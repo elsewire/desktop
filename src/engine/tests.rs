@@ -1,0 +1,486 @@
+use super::*;
+use elsewire_client::Error;
+use elsewire_protocol::{
+    self as wire, auth_request::Action as Auth, auth_result::Step, request::Op,
+    response::Result as Reply,
+};
+use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use std::{cell::RefCell, rc::Rc};
+
+const ORIGIN: &str = "https://chat.example";
+const INSTANCE: &str = "test";
+const PEER: u64 = 9_007_199_254_740_993;
+const PASSWORD: &str = "synthetic-password";
+const EMAIL: &str = "test@example.invalid";
+
+#[derive(Default)]
+struct Fixture {
+    saved: Vec<u8>,
+    fail_write: bool,
+    totp: bool,
+    device: Vec<u8>,
+    transcript: Vec<u8>,
+    sent: Vec<wire::Message>,
+    incoming: Vec<wire::Event>,
+    receipts: Vec<u64>,
+    offline: bool,
+    reject: Option<&'static str>,
+    calls: usize,
+}
+
+#[derive(Clone, Default)]
+struct Server(Rc<RefCell<Fixture>>);
+
+fn profile(id: u64) -> wire::Profile {
+    wire::Profile {
+        account: Some(wire::AccountId {
+            instance: INSTANCE.into(),
+            id,
+        }),
+        username: if id == PEER { "fern" } else { "sky" }.into(),
+        ..Default::default()
+    }
+}
+
+fn auth(step: Step) -> Reply {
+    Reply::Auth(wire::AuthResult { step: Some(step) })
+}
+
+fn failure(code: &str) -> Reply {
+    Reply::Error(wire::Failure {
+        code: code.into(),
+        retry_after_seconds: if code == "rate_limited" { 60 } else { 0 },
+    })
+}
+
+fn session() -> Reply {
+    Reply::Session(wire::Session {
+        token: vec![8; 32],
+        profile: Some(profile(1)),
+        expires_at_ms: i64::MAX,
+        device: Some(wire::Device {
+            id: vec![7; 16],
+            trusted_at_ms: 1,
+        }),
+    })
+}
+
+impl Transport for Server {
+    fn origin(&self) -> &str {
+        ORIGIN
+    }
+
+    fn exchange(&self, request: &wire::Request) -> Result<wire::Response, Error> {
+        let mut f = self.0.borrow_mut();
+        f.calls += 1;
+        if f.offline {
+            return Err(Error::Network);
+        }
+        let reply = match request.op.as_ref().unwrap() {
+            Op::Auth(a) => {
+                assert!(request.token.is_empty());
+                match a.action.as_ref().unwrap() {
+                    Auth::Capabilities(_) => auth(Step::Capabilities(wire::AuthCapabilities {
+                        origin: ORIGIN.into(),
+                        instance: INSTANCE.into(),
+                        rp_id: String::new(),
+                    })),
+                    Auth::Begin(begin) => {
+                        assert_eq!(begin.purpose, wire::AuthPurpose::PasswordLogin as i32);
+                        let challenge = wire::AuthChallenge {
+                            nonce: vec![5; 32],
+                            expires_at_ms: i64::MAX,
+                            ..Default::default()
+                        };
+                        f.device = begin.device_key.clone();
+                        f.transcript = wire::auth_transcript(INSTANCE, ORIGIN, begin, &challenge);
+                        auth(Step::Challenge(challenge))
+                    }
+                    Auth::Finish(finish) => {
+                        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &f.device)
+                            .verify(&f.transcript, &finish.device_signature)
+                            .unwrap();
+                        if finish.password != PASSWORD {
+                            failure("invalid_credentials")
+                        } else if f.totp {
+                            auth(Step::TotpRequired(wire::TotpRequired {
+                                ticket: vec![3; 32],
+                                expires_at_ms: i64::MAX,
+                            }))
+                        } else {
+                            session()
+                        }
+                    }
+                    Auth::VerifyTotp(t) if t.ticket == [3; 32] && t.code == "123456" => session(),
+                    Auth::VerifyTotp(_) => failure("invalid_code"),
+                    _ => panic!("unexpected authentication command"),
+                }
+            }
+            Op::RequestCode(_) | Op::Logout(_) => Reply::Ok(wire::Empty {}),
+            Op::Signup(_) => session(),
+            Op::Lookup(_) => Reply::Profile(profile(PEER)),
+            Op::CatchUp(_) => {
+                assert_eq!(request.token, [8; 32]);
+                if let Some("unauthenticated") = f.reject {
+                    failure("unauthenticated")
+                } else {
+                    Reply::Batch(wire::Batch {
+                        events: std::mem::take(&mut f.incoming),
+                        more: false,
+                    })
+                }
+            }
+            Op::Delivered(delivered) => {
+                f.receipts.push(delivered.message_id);
+                Reply::Ok(wire::Empty {})
+            }
+            Op::Send(send) => {
+                let message = wire::Message {
+                    message_id: 3,
+                    sender: profile(1).account,
+                    recipient: send.recipient.clone(),
+                    text: send.text.clone(),
+                    request_id: send.request_id.clone(),
+                    accepted_at_ms: 1,
+                    recipient_username: "fern".into(),
+                    ..Default::default()
+                };
+                f.sent.push(message.clone());
+                match f.reject {
+                    Some(code) => failure(code),
+                    None => Reply::Accepted(message),
+                }
+            }
+            _ => panic!("unexpected command"),
+        };
+        Ok(wire::Response {
+            result: Some(reply),
+        })
+    }
+}
+
+impl Server {
+    fn open(&self) -> Engine {
+        let mut engine = Engine {
+            transport: Some(Box::new(self.clone())),
+            ..Default::default()
+        };
+        let disk = self.clone();
+        let data = self.0.borrow().saved.clone();
+        engine
+            .restore(
+                Box::new(move |bytes| {
+                    let mut f = disk.0.borrow_mut();
+                    if f.fail_write {
+                        return Err("diagnostic".into());
+                    }
+                    f.saved = bytes.into();
+                    Ok(())
+                }),
+                &data,
+            )
+            .unwrap();
+        engine
+    }
+
+    fn chat(&self) -> Engine {
+        let mut engine = self.open();
+        assert!(engine.handle(login(PASSWORD)).screen == Screen::Chat);
+        assert_eq!(
+            engine.handle(Action::Lookup("@fern".into())).selected,
+            Some(PEER)
+        );
+        engine
+    }
+}
+
+fn login(password: &str) -> Action {
+    Action::Login {
+        origin: ORIGIN.into(),
+        instance: INSTANCE.into(),
+        email: EMAIL.into(),
+        password: Secret::new(password.into()),
+    }
+}
+
+fn send(text: &str) -> Action {
+    Action::Send {
+        peer: PEER,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn device_key_is_scoped_to_origin_instance_and_email() {
+    let device = Device::prepare(None, ORIGIN, INSTANCE, EMAIL).unwrap();
+    let public = device.public_key().unwrap();
+    let prepare = |origin, instance, email| {
+        Device::prepare(Some(&device), origin, instance, email)
+            .unwrap()
+            .public_key()
+            .unwrap()
+    };
+    assert_eq!(prepare(ORIGIN, INSTANCE, "TEST@example.invalid"), public);
+    assert_ne!(prepare(ORIGIN, INSTANCE, "other@example.invalid"), public);
+    assert_ne!(prepare(ORIGIN, "other", EMAIL), public);
+    assert_ne!(prepare("https://other.example", INSTANCE, EMAIL), public);
+    assert!(device.sign("invalid base64!").is_err());
+}
+
+#[test]
+fn invalid_account_snapshot_cannot_unlock_or_replace_the_vault() {
+    let server = Server::default();
+    let mut engine = Engine {
+        transport: Some(Box::new(server.clone())),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&Record {
+        origin: ORIGIN.into(),
+        state: "invalid account data".into(),
+        device: None,
+    })
+    .unwrap();
+    let result = engine.restore(Box::new(|_| panic!("unexpected write")), &bytes);
+    assert_eq!(result.unwrap_err(), BAD_RECORD);
+    assert!(engine.handle(login(PASSWORD)).screen == Screen::Locked);
+    assert!(engine.save.is_none());
+    assert_eq!(server.0.borrow().calls, 0);
+}
+
+#[test]
+fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::default();
+    let unlock = || {
+        let (mut vault, data) = Vault::open_in(dir.path(), "synthetic local phrase").unwrap();
+        let mut engine = Engine {
+            transport: Some(Box::new(server.clone())),
+            ..Default::default()
+        };
+        engine
+            .restore(
+                Box::new(move |bytes| vault.save(bytes)),
+                &Zeroizing::new(data),
+            )
+            .unwrap();
+        engine
+    };
+    let mut engine = unlock();
+    assert!(engine.handle(login(PASSWORD)).screen == Screen::Chat);
+    let public = server.0.borrow().device.clone();
+    engine.handle(Action::Lookup("fern".into()));
+    server.0.borrow_mut().reject = Some("unauthenticated");
+    let expired = engine.handle(send("recover me"));
+    assert!(expired.queued && expired.can_discard);
+    assert!(engine.handle(Action::Lock).screen == Screen::Locked);
+
+    let mut engine = unlock();
+    assert!(engine.view.screen == Screen::Auth && engine.view.can_discard);
+    server.0.borrow_mut().reject = None;
+    server.0.borrow_mut().totp = true;
+    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert_eq!(server.0.borrow().device, public);
+    // Discard is only available from the recovery screen.
+    assert!(engine.handle(Action::Logout).screen == Screen::Totp);
+    let restored = engine.handle(Action::Totp(Secret::new("123456".into())));
+    assert!(restored.screen == Screen::Chat);
+    assert_eq!(restored.messages.len(), 1);
+    assert_eq!(restored.messages[0].text, "recover me");
+    assert_eq!(restored.messages[0].status, "pending");
+    assert_eq!(server.0.borrow().sent.len(), 1);
+}
+
+#[test]
+fn device_proof_totp_and_restore() {
+    let server = Server::default();
+    let mut engine = server.open();
+    let mut attempt = login(PASSWORD);
+    if let Action::Login { instance, .. } = &mut attempt {
+        *instance = "different".into();
+    }
+    assert!(engine.handle(attempt).screen == Screen::Auth);
+    assert!(server.0.borrow().device.is_empty());
+    assert!(engine.handle(login("wrong")).screen == Screen::Auth);
+    server.0.borrow_mut().totp = true;
+    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert!(server.0.borrow().saved.is_empty());
+    assert!(
+        engine
+            .handle(Action::Totp(Secret::new("999999".into())))
+            .screen
+            == Screen::Auth
+    );
+    assert!(
+        engine
+            .handle(Action::Totp(Secret::new("123456".into())))
+            .screen
+            == Screen::Auth
+    );
+    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert!(
+        engine
+            .handle(Action::Totp(Secret::new("123456".into())))
+            .screen
+            == Screen::Chat
+    );
+    let bytes = server.0.borrow().saved.clone();
+    assert!(!String::from_utf8_lossy(&bytes).contains(PASSWORD));
+    let key = server.0.borrow().device.clone();
+    engine.handle(Action::Lock);
+    let mut engine = server.open();
+    assert!(engine.view.screen == Screen::Chat);
+    server.0.borrow_mut().reject = Some("unauthenticated");
+    assert!(engine.handle(Action::Poll).screen == Screen::Auth);
+    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert_eq!(server.0.borrow().device, key);
+    assert!(engine.handle(Action::Lock).screen == Screen::Locked);
+}
+
+#[test]
+fn signup_and_offline_logout() {
+    let server = Server::default();
+    let mut engine = server.open();
+    let code = engine.handle(Action::Code {
+        origin: ORIGIN.into(),
+        email: EMAIL.into(),
+    });
+    assert!(code.notice.contains(INSTANCE));
+    let view = engine.handle(Action::Signup {
+        origin: ORIGIN.into(),
+        email: EMAIL.into(),
+        username: "sky".into(),
+        display_name: "Sky".into(),
+        code: Secret::new("123456".into()),
+        password: Secret::new(PASSWORD.into()),
+    });
+    assert!(view.screen == Screen::Chat);
+    server.0.borrow_mut().offline = true;
+    let signed_out = engine.handle(Action::Logout);
+    assert!(signed_out.screen == Screen::Auth && signed_out.error.contains("locally"));
+    assert!(server.0.borrow().saved.is_empty());
+}
+
+#[test]
+fn text_boundaries_and_compact_poll() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    for invalid in [" \n", "a\0b", &"猫".repeat(1366)] {
+        assert!(!engine.handle(send(invalid)).queued);
+    }
+    assert!(server.0.borrow().sent.is_empty());
+    let body = "🐈".repeat(1024);
+    let sent = engine.handle(send(&body));
+    assert!(sent.queued && sent.selected.is_none());
+    assert_eq!(sent.messages[0].status, "accepted");
+    let mut delivered = server.0.borrow().sent[0].clone();
+    delivered.delivered = true;
+    server.0.borrow_mut().incoming.push(wire::Event {
+        cursor: 1,
+        message: Some(delivered),
+    });
+    let updated = engine.handle(Action::Poll);
+    assert_eq!(updated.messages[0].status, "delivered");
+    assert_eq!(sent.messages[0].status, "accepted");
+    let idle = engine.handle(Action::Poll);
+    assert!(std::sync::Arc::ptr_eq(&updated.messages, &idle.messages));
+    assert!(std::sync::Arc::ptr_eq(&updated.peers, &idle.peers));
+    assert!(!idle.queued);
+    assert_eq!(idle.messages.len(), 1);
+    assert_eq!(idle.messages[0].text, body);
+    assert_eq!(idle.messages[0].peer, PEER);
+}
+
+#[test]
+fn failed_writes_stop_sends_and_receipts() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    server.0.borrow_mut().fail_write = true;
+    let view = engine.handle(send("unsaved"));
+    assert!(view.screen == Screen::Locked && !view.queued);
+    assert!(server.0.borrow().sent.is_empty());
+    let mut engine = server.open();
+    server.0.borrow_mut().incoming.push(wire::Event {
+        cursor: 1,
+        message: Some(wire::Message {
+            message_id: 9,
+            sender: profile(PEER).account,
+            recipient: profile(1).account,
+            sender_username: "fern".into(),
+            text: "hello".into(),
+            request_id: vec![4; 16],
+            accepted_at_ms: 1,
+            ..Default::default()
+        }),
+    });
+    assert!(engine.handle(Action::Poll).screen == Screen::Locked);
+    engine.handle(Action::Poll);
+    assert!(server.0.borrow().receipts.is_empty());
+}
+
+#[test]
+fn restart_reconciles_pending_and_preserves_terminal_errors() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    server.0.borrow_mut().reject = Some("unavailable");
+    let sent = engine.handle(send("  hello  "));
+    assert!(sent.queued && !sent.error.is_empty());
+    let request_id = sent.messages[0].request_id.clone();
+    assert_eq!(sent.messages[0].status, "pending");
+    engine.handle(Action::Lock);
+    let mut engine = server.open();
+    assert_eq!(engine.view.messages[0].request_id, request_id);
+    let accepted = server.0.borrow().sent[0].clone();
+    server.0.borrow_mut().incoming.push(wire::Event {
+        cursor: 1,
+        message: Some(accepted),
+    });
+    let merged = engine.handle(Action::Retry(request_id));
+    assert_eq!(merged.messages.len(), 1);
+    assert_eq!(merged.messages[0].status, "accepted");
+    assert_eq!(server.0.borrow().sent.len(), 1);
+    server.0.borrow_mut().reject = Some("conflict");
+    assert_eq!(engine.handle(send("conflict")).messages[1].status, "failed");
+    engine.handle(Action::Lock);
+    assert_eq!(server.open().view.messages[1].status, "failed");
+}
+
+#[test]
+fn recovery_cannot_be_overwritten_by_registration() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    server.0.borrow_mut().reject = Some("unauthenticated");
+    let expired = engine.handle(send("pending"));
+    assert!(expired.queued && expired.screen == Screen::Auth && expired.can_discard);
+    assert!(expired.messages.is_empty());
+    let calls = server.0.borrow().calls;
+    engine.handle(Action::Code {
+        origin: ORIGIN.into(),
+        email: EMAIL.into(),
+    });
+    assert_eq!(server.0.borrow().calls, calls);
+    assert!(!engine.handle(Action::Logout).can_discard);
+    assert!(server.0.borrow().saved.is_empty());
+}
+
+#[test]
+fn rate_limited_send_keeps_same_uuid_for_retry() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    server.0.borrow_mut().reject = Some("rate_limited");
+    let pending = engine.handle(send("try again"));
+    let id = pending.messages[0].request_id.clone();
+    let calls = server.0.borrow().calls;
+    assert!(
+        engine
+            .handle(Action::Retry(id.clone()))
+            .error
+            .contains("seconds")
+    );
+    assert_eq!(server.0.borrow().calls, calls);
+    engine.cooldown = None;
+    server.0.borrow_mut().reject = None;
+    let sent = engine.handle(Action::Retry(id));
+    assert_eq!(sent.messages[0].status, "accepted");
+    let f = server.0.borrow();
+    assert_eq!(f.sent[0].request_id, f.sent[1].request_id);
+}

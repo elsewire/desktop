@@ -1,0 +1,508 @@
+//! Single-threaded account worker. Only display data leaves this module.
+
+mod device;
+
+use self::device::Device;
+use crate::{
+    model::{Action, Message, Peer, Screen, Secret, View},
+    vault::Vault,
+};
+use elsewire_client::{Http, Transport, execute};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(test)]
+mod tests;
+
+const BAD_RECORD: &str = "Could not restore the saved account. The vault was left intact.";
+const BAD_REPLY: &str = "The client returned an invalid response.";
+const EXPIRED: &str = "Your session expired. Sign in again.";
+const SAVE_ERROR: &str =
+    "Could not confirm the vault update. Unlock again to check the saved state.";
+const RECOVER: &str = "Sign in to the original account to recover pending messages.";
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    origin: String,
+    state: String,
+    device: Option<Device>,
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        self.state.zeroize();
+    }
+}
+
+struct Challenge {
+    handle: Secret,
+    device: Device,
+}
+
+type Save = dyn FnMut(&[u8]) -> Result<(), String>;
+
+#[derive(Default)]
+pub struct Engine {
+    save: Option<Box<Save>>,
+    transport: Option<Box<dyn Transport>>,
+    record: Record,
+    challenge: Option<Challenge>,
+    cooldown: Option<Instant>,
+    expires: i64,
+    view: View,
+}
+
+impl Engine {
+    /// Run on the same thread for the entire lifetime of the account.
+    pub fn handle(&mut self, action: Action) -> View {
+        self.view.error.clear();
+        self.view.notice.clear();
+        self.view.selected = None;
+        self.view.queued = false;
+        if let Err(message) = self.run(action) {
+            self.view.error = message;
+        }
+        if self.view.screen == Screen::Auth && self.view.can_discard {
+            self.view.notice = format!("{RECOVER} Server {}", self.record.origin);
+        }
+        self.view.clone()
+    }
+
+    fn run(&mut self, action: Action) -> Result<(), String> {
+        use Action::*;
+        if matches!(action, Lock) {
+            self.cancel();
+            *self = Self::default();
+            return Ok(());
+        }
+        let recovering = self.view.screen == Screen::Auth && self.view.can_discard;
+        if matches!(action, Logout) && (self.view.screen == Screen::Chat || recovering) {
+            return self.logout();
+        }
+        if self.view.screen == Screen::Chat && expired(self.expires) {
+            return self.expire();
+        }
+        match (&self.view.screen, action) {
+            (Screen::Locked, Unlock(passphrase)) => {
+                let (mut vault, data) = Vault::open(&passphrase)?;
+                drop(passphrase);
+                self.restore(
+                    Box::new(move |bytes| vault.save(bytes)),
+                    &Zeroizing::new(data),
+                )
+            }
+            (Screen::Auth, Code { origin, email }) => {
+                let instance = self.registration(&origin)?;
+                self.call(json!({"op":"code", "email":email.trim()}))?;
+                self.view.notice = format!("Check your email for a code. Instance {instance}");
+                Ok(())
+            }
+            (
+                Screen::Auth,
+                Signup {
+                    origin,
+                    email,
+                    password,
+                    code,
+                    username,
+                    display_name,
+                },
+            ) => {
+                let instance = self.registration(&origin)?;
+                let response = self.request(json!({
+                    "op":"signup","email":email.trim(),"password":password.as_str(),
+                    "code":code.trim(),"username":username.trim(),"display_name":display_name.trim(),
+                }))?;
+                if response["error"] == "" && response["me"]["instance"] != instance {
+                    return Err("The account did not match the advertised instance.".into());
+                }
+                self.accept(response, None)?;
+                self.start_chat()
+            }
+            (
+                Screen::Auth,
+                Login {
+                    origin,
+                    instance,
+                    email,
+                    password,
+                },
+            ) => {
+                self.connect(&origin)?;
+                self.login(instance.trim(), email.trim(), password)
+            }
+            (Screen::Totp, Totp(code)) => {
+                let challenge = self.challenge.take().ok_or(BAD_REPLY)?;
+                self.view.screen = Screen::Auth;
+                let response = self.request(json!({
+                    "op":"verify_totp","handle":challenge.handle.as_str(),"code":code.trim()
+                }))?;
+                self.accept(response, Some(challenge.device))?;
+                self.start_chat()
+            }
+            (Screen::Chat, Lookup(username)) => {
+                self.check_delay()?;
+                let result = self.call(json!({"op":"lookup","username":username.trim()}))?;
+                let id = result["found"]["id"].as_u64().ok_or(BAD_REPLY)?;
+                if !self.view.peers.iter().any(|peer| peer.id == id) {
+                    return Err("Choose an account other than your own.".into());
+                }
+                self.view.selected = Some(id);
+                Ok(())
+            }
+            (Screen::Chat, Send { peer, text }) => {
+                if text.trim().is_empty() || text.contains('\0') || text.len() > 4096 {
+                    return Err("Enter a nonblank message of up to 4096 UTF-8 bytes without NUL characters.".into());
+                }
+                let queued = self.call(json!({"op":"queue","peer":peer,"text":text}))?;
+                self.view.queued = true;
+                self.check_delay()?;
+                self.call(json!({"op":"retry","request_id":queued["request_id"]}))?;
+                Ok(())
+            }
+            (Screen::Chat, Retry(id)) => {
+                // A lost acknowledgement may already be in the inbox.
+                if self.poll()? {
+                    return Err("Still catching up. Retry once sync finishes.".into());
+                }
+                if self
+                    .view
+                    .messages
+                    .iter()
+                    .any(|m| m.outgoing && m.request_id == id && m.status == "pending")
+                {
+                    self.call(json!({"op":"retry","request_id":id}))?;
+                }
+                Ok(())
+            }
+            (Screen::Chat, Poll) => self.poll().map(|_| ()),
+            _ => Err("That action is no longer available.".into()),
+        }
+    }
+
+    fn connect(&mut self, server: &str) -> Result<(), String> {
+        let http = Http::new(server.trim()).map_err(|_| error_message("invalid_server"))?;
+        if !self.record.state.is_empty() && self.record.origin != http.origin() {
+            return Err(RECOVER.into());
+        }
+        if self
+            .transport
+            .as_ref()
+            .is_none_or(|t| t.origin() != http.origin())
+        {
+            self.transport = Some(Box::new(http));
+            self.cooldown = None;
+        }
+        self.check_delay()
+    }
+
+    fn registration(&mut self, origin: &str) -> Result<String, String> {
+        if !self.record.state.is_empty() {
+            return Err(RECOVER.into());
+        }
+        self.connect(origin)?;
+        let capabilities = self.call(json!({"op":"capabilities"}))?;
+        Ok(capabilities["instance"].as_str().ok_or(BAD_REPLY)?.into())
+    }
+
+    fn login(&mut self, instance: &str, email: &str, password: Secret) -> Result<(), String> {
+        let device = Device::prepare(self.record.device.as_ref(), self.origin()?, instance, email)?;
+        // password_login checks the canonical origin and instance via capabilities
+        // before submitting the public key. The password only follows a valid proof.
+        let begin = self.call(json!({"op":"password_login","instance":instance,
+            "email":email,"device_key":device.public_key()?}))?;
+        let signature = device
+            .sign(begin["transcript"].as_str().ok_or(BAD_REPLY)?)
+            .inspect_err(|_| self.cancel())?;
+        let finish = self.request(json!({"op":"auth_continue","handle":begin["handle"],
+            "device_signature":signature,"password":password.as_str()}))?;
+        drop(password);
+        if finish["step"] == "totp_required" {
+            self.challenge = Some(Challenge {
+                handle: Secret::new(finish["handle"].as_str().ok_or(BAD_REPLY)?.into()),
+                device,
+            });
+            self.view.screen = Screen::Totp;
+            return Ok(());
+        }
+        self.accept(finish, Some(device))?;
+        self.start_chat()
+    }
+
+    fn cancel(&mut self) {
+        if let Some(transport) = &self.transport {
+            execute(transport.as_ref(), "", json!({"op":"auth_cancel"}));
+        }
+    }
+
+    fn restore(&mut self, save: Box<Save>, bytes: &[u8]) -> Result<(), String> {
+        if !bytes.is_empty() {
+            let record: Record = serde_json::from_slice(bytes).map_err(|_| BAD_RECORD)?;
+            if let Some(device) = &record.device {
+                device.public_key().map_err(|_| BAD_RECORD)?;
+            }
+            self.connect(&record.origin).map_err(|_| BAD_RECORD)?;
+            if self.origin()? != record.origin {
+                return Err(BAD_RECORD.into());
+            }
+            self.record = record;
+        }
+        self.save = Some(save);
+        self.view.screen = Screen::Auth;
+        if self.record.state.is_empty() {
+            return Ok(());
+        }
+        if self.call(json!({"op":"view"})).is_err() {
+            return self.lock_error(BAD_RECORD);
+        }
+        if self.view.screen == Screen::Chat {
+            return self.start_chat();
+        }
+        Ok(())
+    }
+
+    fn start_chat(&mut self) -> Result<(), String> {
+        if self.view.screen != Screen::Chat {
+            return Err(BAD_REPLY.into());
+        }
+        if expired(self.expires) {
+            return self.expire();
+        }
+        self.poll().map(|_| ())
+    }
+
+    // Bound a worker turn so a busy inbox cannot starve lock or sign-out.
+    fn poll(&mut self) -> Result<bool, String> {
+        self.check_delay()?;
+        for _ in 0..2 {
+            if self.call(json!({"op":"poll"}))?["more"] != true {
+                return Ok(false);
+            }
+        }
+        self.view.notice = "Catching up on messages…".into();
+        Ok(true)
+    }
+
+    fn check_delay(&self) -> Result<(), String> {
+        if let Some(until) = self.cooldown
+            && until > Instant::now()
+        {
+            return Err(format!(
+                "Try again in {} seconds.",
+                until.saturating_duration_since(Instant::now()).as_secs() + 1
+            ));
+        }
+        Ok(())
+    }
+
+    fn origin(&self) -> Result<&str, String> {
+        self.transport
+            .as_ref()
+            .map(|t| t.origin())
+            .ok_or_else(|| BAD_RECORD.into())
+    }
+
+    fn request(&self, command: Value) -> Result<Value, String> {
+        let transport = self.transport.as_ref().ok_or(BAD_RECORD)?;
+        Ok(execute(transport.as_ref(), &self.record.state, command))
+    }
+
+    fn call(&mut self, command: Value) -> Result<Value, String> {
+        let response = self.request(command)?;
+        let rejected = response["error"] == "unauthenticated" && self.view.screen == Screen::Chat;
+        let result = self.accept(response, None);
+        if rejected && self.save.is_some() {
+            self.expire()?;
+        }
+        result
+    }
+
+    fn expire(&mut self) -> Result<(), String> {
+        let response = self.request(json!({"op":"expire"}))?;
+        self.accept(response, None)?;
+        Err(EXPIRED.into())
+    }
+
+    fn logout(&mut self) -> Result<(), String> {
+        let remote = self.view.screen == Screen::Chat;
+        let revoked = remote && self.request(json!({"op":"logout"}))?["error"] == "";
+        self.record = Record::default();
+        self.persist()?;
+        self.view = View {
+            screen: Screen::Auth,
+            ..View::default()
+        };
+        self.expires = 0;
+        self.transport = None;
+        self.cooldown = None;
+        if remote && !revoked {
+            return Err(
+                "Signed out locally. The server did not confirm session revocation.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, mut response: Value, device: Option<Device>) -> Result<Value, String> {
+        // Even a failed command can change the outbox or consume receipts.
+        // Never project, retry, or acknowledge anything ahead of this commit.
+        if let Value::String(state) = response["state"].take() {
+            if state != self.record.state || (device.is_some() && response["error"] == "") {
+                let origin = self.origin()?.to_owned();
+                if response["error"] == "" && (device.is_some() || self.record.state.is_empty()) {
+                    self.record.device = device;
+                }
+                self.record.origin = origin;
+                self.record.state.zeroize();
+                self.record.state = state;
+                self.persist()?;
+            }
+            if !self.record.state.is_empty() {
+                self.expires = response["expires_at_ms"].as_i64().ok_or(BAD_REPLY)?;
+                if self.expires == 0 {
+                    self.view = View {
+                        screen: Screen::Auth,
+                        can_discard: true,
+                        queued: self.view.queued,
+                        ..View::default()
+                    };
+                } else {
+                    self.project(&mut response)?;
+                }
+            } else {
+                self.view = View {
+                    screen: Screen::Auth,
+                    ..View::default()
+                };
+                self.expires = 0;
+            }
+        }
+        let error = response["error"].as_str().ok_or(BAD_REPLY)?;
+        if error.is_empty() {
+            return Ok(response);
+        }
+        let seconds = response["retry_after_seconds"].as_u64().unwrap_or_default();
+        if seconds > 0 {
+            self.cooldown = Instant::now().checked_add(Duration::from_secs(seconds));
+            return Err(format!(
+                "{} Try again in {seconds} seconds.",
+                error_message(error)
+            ));
+        }
+        Err(error_message(error).into())
+    }
+
+    fn project(&mut self, response: &mut Value) -> Result<(), String> {
+        let me = &response["me"];
+        let own = me["id"].as_u64().ok_or(BAD_REPLY)?;
+        self.view.me = format!(
+            "@{} · {} · {}",
+            me["username"].as_str().ok_or(BAD_REPLY)?,
+            me["instance"].as_str().ok_or(BAD_REPLY)?,
+            self.record.origin
+        );
+        self.view.screen = Screen::Chat;
+        self.view.can_discard = false;
+        self.view.peers = response["peers"]
+            .as_array_mut()
+            .ok_or(BAD_REPLY)?
+            .iter_mut()
+            .map(|p| {
+                Ok(Peer {
+                    id: p["id"].as_u64().ok_or(BAD_REPLY)?,
+                    username: take_string(&mut p["username"])?,
+                    display_name: take_string(&mut p["display_name"])?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        self.view.messages = response["messages"]
+            .as_array_mut()
+            .ok_or(BAD_REPLY)?
+            .iter_mut()
+            .map(|m| {
+                let sender = m["sender"].as_u64().ok_or(BAD_REPLY)?;
+                let outgoing = sender == own;
+                let mut text = take_string(&mut m["text"])?;
+                if !m["attachment"].is_null() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str("[Attachment unavailable on desktop]");
+                }
+                Ok(Message {
+                    peer: if outgoing {
+                        m["recipient"].as_u64().ok_or(BAD_REPLY)?
+                    } else {
+                        sender
+                    },
+                    outgoing,
+                    text,
+                    request_id: take_string(&mut m["request_id"])?,
+                    status: take_string(&mut m["status"])?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(())
+    }
+
+    fn persist(&mut self) -> Result<(), String> {
+        let bytes = if self.record.state.is_empty() && self.record.device.is_none() {
+            Zeroizing::new(Vec::new())
+        } else {
+            let Ok(bytes) = serde_json::to_vec(&self.record) else {
+                return self.lock_error(SAVE_ERROR);
+            };
+            Zeroizing::new(bytes)
+        };
+        if self.save.as_mut().is_none_or(|save| save(&bytes).is_err()) {
+            return self.lock_error(SAVE_ERROR);
+        }
+        Ok(())
+    }
+
+    fn lock_error(&mut self, message: &str) -> Result<(), String> {
+        let queued = self.view.queued;
+        *self = Self::default();
+        self.view.queued = queued;
+        Err(message.into())
+    }
+}
+
+fn expired(expires: i64) -> bool {
+    expires <= 0
+        || !SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| now.as_millis() < expires as u128)
+}
+
+fn take_string(value: &mut Value) -> Result<String, String> {
+    match value.take() {
+        Value::String(text) => Ok(text),
+        _ => Err(BAD_REPLY.into()),
+    }
+}
+
+fn error_message(code: &str) -> &'static str {
+    match code {
+        "invalid_server" => "Check the server origin and instance. Use HTTPS or loopback HTTP.",
+        "invalid_state" => BAD_RECORD,
+        "invalid_request" => "Check your details or start sign-in again.",
+        "unsupported_version" => "This server does not support this client version.",
+        "unauthenticated" => EXPIRED,
+        "invalid_credentials" => "Sign-in failed. Check the email and password.",
+        "invalid_code" => "Invalid or expired code. Start again.",
+        "username_taken" => "That username is taken.",
+        "account_exists" => "An account already exists. Sign in instead.",
+        "forbidden" => "The server denied this request.",
+        "not_found" => "Account or message not found.",
+        "conflict" => "This request conflicts with existing account or message data.",
+        "rate_limited" => "Too many requests. Wait and try again.",
+        "network" => "Could not reach the server. Check your connection.",
+        "unavailable" => "The server is temporarily unavailable.",
+        "invalid_response" => "The server returned an invalid response.",
+        _ => "The request could not be completed.",
+    }
+}

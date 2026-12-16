@@ -1,0 +1,51 @@
+name: Windows
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: desktop
+          persist-credentials: false
+      - name: Fetch the matching client and protocol
+        shell: pwsh
+        run: |
+          $pins = @{
+            "libelsewire" = "cee6ef22979600ef65627dc72db998ace8c9ef82"
+            "protocol" = "c30149a767215097e9cc9a77e51f06d3ee74e5d0"
+          }
+          foreach ($repo in $pins.Keys) {
+            git clone --quiet --depth 1 --branch v0.4.0 "https://github.com/elsewire/$repo.git" $repo
+            if ($LASTEXITCODE -ne 0 -or (git -C $repo rev-parse HEAD) -ne $pins[$repo]) {
+              throw "Unexpected revision for $repo"
+            }
+          }
+      - name: Install protoc and Rust
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-win64.zip -OutFile protoc.zip
+          if ((Get-FileHash protoc.zip).Hash -ne "71852a30cf62975358edfcbbff93086e8857a079c8e4d6904881aa968d65c7f9") {
+            throw "Unexpected protoc archive"
+          }
+          Expand-Archive protoc.zip -DestinationPath protoc
+          "$PWD\protoc\bin" >> $env:GITHUB_PATH
+          rustup toolchain install 1.100.1 --profile minimal
+      - name: Test on Windows x64
+        working-directory: desktop
+        run: cargo +1.100.1 test --locked --release
+      - name: Build with MSVC
+        working-directory: desktop
+        run: cargo +1.100.1 build --locked --release
+      - name: Start the executable
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $process = Start-Process .\target\release\elsewire-desktop.exe -ArgumentList '--version' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Startup failed" }
