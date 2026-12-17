@@ -23,7 +23,7 @@ use std::os::windows::fs::OpenOptionsExt;
 const MAGIC: &[u8; 8] = b"EWVAULT\x01";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
-const MAX_RECORD: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_RECORD: usize = 256 * 1024 * 1024;
 const CORRUPT: &str = "The local vault is damaged or uses an unsupported format.";
 const READ: &str = "Cannot read the local vault. Check the storage location and permissions.";
 const SAVE: &str = "Cannot confirm the vault was saved. Check disk space and unlock again.";
@@ -40,9 +40,9 @@ pub struct Vault {
 
 impl Vault {
     /// Unlock the local profile, creating an authenticated empty record on first use.
-    /// Passphrases require at least ten Unicode scalar values. The caller owns
-    /// the plaintext and should clear it after decoding.
-    pub fn open(passphrase: &str) -> Result<(Self, Vec<u8>), String> {
+    /// Passphrases require at least ten Unicode scalar values. Drop the
+    /// zeroizing plaintext buffer as soon as the record is decoded.
+    pub fn open(passphrase: &str) -> Result<(Self, Zeroizing<Vec<u8>>), String> {
         let dirs = ProjectDirs::from("", "", "Elsewire").ok_or(READ)?;
         if !dirs.data_local_dir().is_absolute() {
             return Err(READ.into());
@@ -50,7 +50,10 @@ impl Vault {
         Self::open_in(dirs.data_local_dir(), passphrase)
     }
 
-    pub(crate) fn open_in(directory: &Path, passphrase: &str) -> Result<(Self, Vec<u8>), String> {
+    pub(crate) fn open_in(
+        directory: &Path,
+        passphrase: &str,
+    ) -> Result<(Self, Zeroizing<Vec<u8>>), String> {
         if passphrase.chars().count() < 10 {
             return Err("Use at least 10 characters for the local passphrase.".into());
         }
@@ -88,10 +91,10 @@ impl Vault {
             key: derive_key(passphrase, &salt)?,
             _lock: lock,
         };
-        let mut data = if let Some(file) = input {
+        let data = if let Some(file) = input {
             vault.decrypt(file)?
         } else {
-            vault.save(&[])?;
+            vault.save(Zeroizing::default())?;
             Zeroizing::new(Vec::new())
         };
         if !initialized {
@@ -107,7 +110,7 @@ impl Vault {
             #[cfg(unix)]
             sync_directory(directory)?;
         }
-        Ok((vault, std::mem::take(&mut *data)))
+        Ok((vault, data))
     }
 
     fn cipher(&self) -> Result<LessSafeKey, String> {
@@ -141,12 +144,12 @@ impl Vault {
 
     /// Commit before advancing the client. On failure, drop the vault and reopen
     /// because the replacement may already have succeeded before a sync failed.
-    pub fn save(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() > MAX_RECORD {
+    /// Consume the disposable snapshot so encryption needs no second copy.
+    pub fn save(&mut self, mut ciphertext: Zeroizing<Vec<u8>>) -> Result<(), String> {
+        if ciphertext.len() > MAX_RECORD {
             return Err(TOO_LARGE.into());
         }
         let nonce = random::<NONCE_LEN>()?;
-        let mut ciphertext = Zeroizing::new(data.to_vec());
         let tag = self
             .cipher()?
             .seal_in_place_separate_tag(

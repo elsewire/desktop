@@ -1,4 +1,4 @@
-# Building Elsewire Desktop 0.8.0
+# Building Elsewire Desktop 0.9.0
 
 The application consists of the patched desktop executable and its sibling `elsewire-worker`. Both files must come from the same source revision and live in a directory you trust. Use an ordinary user account for all builds.
 
@@ -55,7 +55,7 @@ python package.py ..\tdesktop\out\Release\Elsewire.exe ..\Elsewire
 
 ## Verification and packaging
 
-The CI workflow checks the worker, source preparation, Qt network denial and the native forms and process transport on both systems. The source check compares notices and the integrated code with this checkout and flags direct Qt networking calls for review. It cannot detect every network path. Building and exercising the full application remains a separate verification step. To run the network check locally with Qt 6 development files available, use the following commands.
+The CI workflow checks the worker, source preparation, Qt network denial and the native forms and process transport on both systems. The source check verifies the application display version and Windows file and product versions against Cargo. It compares notices and the integrated code with this checkout and flags direct Qt networking calls for review. It cannot detect every network path. Building and exercising the full application remains a separate verification step. To run the network check locally with Qt 6 development files available, use the following commands.
 
 ```sh
 cmake -S packaging -B ../offline

@@ -37,6 +37,7 @@ struct Fixture {
     incoming: Vec<wire::Event>,
     receipts: Vec<u64>,
     offline: bool,
+    secret_poll_offline: bool,
     reject: Option<&'static str>,
     calls: usize,
 }
@@ -132,14 +133,16 @@ impl Transport for Server {
             Op::RequestCode(_) | Op::Logout(_) => Reply::Ok(wire::Empty {}),
             Op::Signup(_) => session(),
             Op::Lookup(_) => Reply::Profile(profile(PEER)),
-            Op::CatchUp(_) => {
+            Op::CatchUp(page) => {
                 assert_eq!(request.token, [8; 32]);
                 if let Some("unauthenticated") = f.reject {
                     failure("unauthenticated")
                 } else {
+                    let count = f.incoming.len().min(page.limit as usize);
+                    let events = f.incoming.drain(..count).collect();
                     Reply::Batch(wire::Batch {
-                        events: std::mem::take(&mut f.incoming),
-                        more: false,
+                        events,
+                        more: !f.incoming.is_empty(),
                     })
                 }
             }
@@ -148,6 +151,11 @@ impl Transport for Server {
                 Reply::Ok(wire::Empty {})
             }
             Op::Secret(secret) => {
+                if f.secret_poll_offline
+                    && matches!(secret.action, Some(wire::secret_request::Action::Poll(_)))
+                {
+                    return Err(Error::Network);
+                }
                 if let Some(wire::secret_request::Action::Send(send)) = &secret.action {
                     f.secret_sends.push(send.clone());
                     if let Some(code) = f.reject {
@@ -198,10 +206,10 @@ impl Server {
                     if f.fail_write {
                         return Err("diagnostic".into());
                     }
-                    f.saved = bytes.into();
+                    f.saved = bytes.to_vec();
                     Ok(())
                 }),
-                &data,
+                data.into(),
             )
             .unwrap();
         engine
@@ -256,6 +264,26 @@ fn device_key_is_scoped_to_origin_instance_and_email() {
 }
 
 #[test]
+fn vault_sizing_counts_escaped_json_and_keeps_the_existing_format() {
+    assert!(Record::default().encode().unwrap().is_empty());
+    let record = Record {
+        origin: ORIGIN.into(),
+        state: json!({"text":"猫\n\u{0001}\""}).to_string(),
+        device: Some(Device::prepare(None, ORIGIN, INSTANCE, EMAIL).unwrap()),
+    };
+    let expected = serde_json::to_vec(&record).unwrap();
+    assert!(expected.len() > record.state.len());
+    assert!(*record.encode().unwrap() == expected);
+
+    let mut exact = RecordSize(MAX_RECORD - expected.len());
+    serde_json::to_writer(&mut exact, &record).unwrap();
+    assert_eq!(exact.0, MAX_RECORD);
+    let mut short = RecordSize(MAX_RECORD - expected.len() + 1);
+    let error = serde_json::to_writer(&mut short, &record).unwrap_err();
+    assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
+}
+
+#[test]
 fn invalid_account_snapshot_cannot_unlock_or_replace_the_vault() {
     let server = Server::default();
     let mut engine = Engine {
@@ -268,11 +296,35 @@ fn invalid_account_snapshot_cannot_unlock_or_replace_the_vault() {
         device: None,
     })
     .unwrap();
-    let result = engine.restore(Box::new(|_| panic!("unexpected write")), &bytes);
+    let result = engine.restore(Box::new(|_| panic!("unexpected write")), bytes.into());
     assert_eq!(result.unwrap_err(), BAD_RECORD);
     assert!(engine.handle(login(test_password())).screen == Screen::Locked);
     assert!(engine.save.is_none());
     assert_eq!(server.0.borrow().calls, 0);
+}
+
+#[test]
+fn failed_snapshot_migration_reports_a_storage_error_and_stays_locked() {
+    let server = Server::default();
+    let mut record = server.chat().record;
+    // The client upgrades the old account format on the first view.
+    let mut legacy: Value = serde_json::from_str(&record.state).unwrap();
+    legacy["version"] = json!(1);
+    record.state = legacy.to_string();
+    let mut engine = Engine {
+        transport: Some(Box::new(server.clone())),
+        ..Default::default()
+    };
+    let calls = server.0.borrow().calls;
+    let result = engine.restore(
+        Box::new(|_| Err("disk full".into())),
+        record.encode().unwrap(),
+    );
+    assert_eq!(result.unwrap_err(), SAVE_ERROR);
+    assert!(engine.view.screen == Screen::Locked);
+    assert!(engine.save.is_none());
+    assert!(engine.record.state.is_empty());
+    assert_eq!(server.0.borrow().calls, calls);
 }
 
 #[test]
@@ -286,10 +338,7 @@ fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
             ..Default::default()
         };
         engine
-            .restore(
-                Box::new(move |bytes| vault.save(bytes)),
-                &Zeroizing::new(data),
-            )
+            .restore(Box::new(move |bytes| vault.save(bytes)), data)
             .unwrap();
         engine
     };
@@ -513,6 +562,48 @@ fn restart_reconciles_pending_and_preserves_terminal_errors() {
 }
 
 #[test]
+fn retry_waits_for_an_acknowledgement_beyond_the_two_page_budget() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    server.0.borrow_mut().reject = Some("unavailable");
+    let pending = engine.handle(send("lost acknowledgement"));
+    let retry = || Action::Retry {
+        request_id: pending.messages[0].request_id.clone(),
+    };
+    let mut f = server.0.borrow_mut();
+    f.reject = None;
+    let ack = f.sent[0].clone();
+    f.incoming.extend((1..=64).map(|cursor| wire::Event {
+        cursor,
+        message: Some(wire::Message {
+            message_id: 100 + cursor,
+            sender: profile(PEER).account,
+            recipient: profile(1).account,
+            sender_username: "fern".into(),
+            text: "earlier".into(),
+            request_id: vec![cursor as u8; 16],
+            accepted_at_ms: 1,
+            delivered: true,
+            ..Default::default()
+        }),
+    }));
+    f.incoming.push(wire::Event {
+        cursor: 65,
+        message: Some(ack),
+    });
+    drop(f);
+
+    let busy = engine.handle(retry());
+    assert!(busy.error.contains("catching up"));
+    assert_eq!(busy.messages[0].status, "pending");
+    assert_eq!(server.0.borrow().incoming.len(), 1);
+    let merged = engine.handle(retry());
+    assert!(merged.error.is_empty(), "{}", merged.error);
+    assert_eq!(merged.messages[0].status, "accepted");
+    assert_eq!(server.0.borrow().sent.len(), 1);
+}
+
+#[test]
 fn recovery_cannot_be_overwritten_by_registration() {
     let server = Server::default();
     let mut engine = server.chat();
@@ -597,6 +688,38 @@ fn paired(server: &Server) -> Engine {
     let result = engine.handle(Action::Pair { peer: PEER, card });
     assert_eq!(result.secret.peers, vec![PEER], "{}", result.error);
     engine
+}
+
+#[test]
+fn cloud_retry_requires_cloud_sync_but_not_a_secret_inbox() {
+    let server = Server::default();
+    let mut engine = paired(&server);
+    server.0.borrow_mut().reject = Some("unavailable");
+    let pending = engine.handle(send("retry me"));
+    let retry = || Action::Retry {
+        request_id: pending.messages[0].request_id.clone(),
+    };
+    assert_eq!(pending.messages[0].status, "pending");
+
+    server.0.borrow_mut().reject = None;
+    server.0.borrow_mut().offline = true;
+    let blocked = engine.handle(retry());
+    assert_eq!(blocked.error, error_message("network"));
+    assert_eq!(blocked.messages[0].status, "pending");
+    assert_eq!(server.0.borrow().sent.len(), 1);
+
+    server.0.borrow_mut().offline = false;
+    server.0.borrow_mut().secret_poll_offline = true;
+    let poll = engine.handle(Action::Poll { compact: true });
+    assert_eq!(poll.error, error_message("network"));
+    let calls = server.0.borrow().calls;
+    let retried = engine.handle(retry());
+    assert!(retried.error.is_empty(), "{}", retried.error);
+    assert_eq!(retried.messages[0].status, "accepted");
+    let f = server.0.borrow();
+    assert_eq!(f.calls - calls, 2);
+    assert_eq!(f.sent.len(), 2);
+    assert_eq!(f.sent[0].request_id, f.sent[1].request_id);
 }
 
 #[test]
@@ -744,7 +867,7 @@ fn closing_listener_blocks_replacement_even_across_lock() {
     engine.handle(Action::Lock {});
     engine.transport = Some(Box::new(server.clone()));
     let saved = server.0.borrow().saved.clone();
-    engine.restore(Box::new(|_| Ok(())), &saved).unwrap();
+    engine.restore(Box::new(|_| Ok(())), saved.into()).unwrap();
     let result = engine.handle(Action::Listen {
         peer: PEER,
         contact: false,

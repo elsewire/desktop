@@ -18,7 +18,7 @@ fn v1_profile_opens_across_implementations() {
     let path = profile.join("vault.bin");
     fs::write(&path, bytes).unwrap();
     assert_eq!(
-        Vault::open_in(&profile, PASSPHRASE).unwrap().1,
+        Vault::open_in(&profile, PASSPHRASE).unwrap().1.as_slice(),
         b"v1 profile"
     );
     assert_eq!(fs::read(path).unwrap(), bytes);
@@ -31,10 +31,10 @@ fn a_displaced_writer_cannot_replace_the_active_profile() {
     let (mut old, _) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
     fs::rename(dir.path().join("vault.lock"), dir.path().join("old.lock")).unwrap();
     let (mut active, _) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
-    active.save(STATE).unwrap();
+    active.save(STATE.to_vec().into()).unwrap();
     let path = dir.path().join("vault.bin");
     let committed = fs::read(&path).unwrap();
-    assert!(old.save(b"stale").is_err());
+    assert!(old.save(b"stale".to_vec().into()).is_err());
     assert_eq!(fs::read(path).unwrap(), committed);
 }
 
@@ -64,10 +64,10 @@ fn replacement_keeps_the_lock_and_uses_a_fresh_nonce() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("vault.bin");
     let (mut vault, _) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
-    vault.save(STATE).unwrap();
+    vault.save(STATE.to_vec().into()).unwrap();
     let first = fs::read(&path).unwrap();
     assert!(!first.windows(STATE.len()).any(|bytes| bytes == STATE));
-    vault.save(STATE).unwrap();
+    vault.save(STATE.to_vec().into()).unwrap();
     let second = fs::read(&path).unwrap();
     let offset = MAGIC.len() + SALT_LEN;
     assert_ne!(
@@ -90,8 +90,8 @@ fn replacement_keeps_the_lock_and_uses_a_fresh_nonce() {
     drop(vault);
 
     let (mut vault, state) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
-    assert_eq!(state, STATE);
-    vault.save(&[]).unwrap();
+    assert_eq!(state.as_slice(), STATE);
+    vault.save(Zeroizing::default()).unwrap();
     drop(vault);
     assert!(Vault::open_in(dir.path(), PASSPHRASE).unwrap().1.is_empty());
 }
@@ -101,7 +101,7 @@ fn damage_is_never_replaced_by_a_new_vault() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("vault.bin");
     let (mut vault, _) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
-    vault.save(STATE).unwrap();
+    vault.save(STATE.to_vec().into()).unwrap();
     drop(vault);
     let mut damaged = fs::read(&path).unwrap();
     *damaged.last_mut().unwrap() ^= 1;
@@ -118,16 +118,19 @@ fn failed_replacement_removes_only_the_temporary_file() {
     let path = dir.path().join("vault.bin");
     let backup = dir.path().join("backup");
     let (mut vault, _) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
-    vault.save(STATE).unwrap();
+    vault.save(STATE.to_vec().into()).unwrap();
     fs::rename(&path, &backup).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(vault.save(b"uncommitted").is_err());
+    assert!(vault.save(b"uncommitted".to_vec().into()).is_err());
     drop(vault);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     assert!(Vault::open_in(dir.path(), PASSPHRASE).is_err());
     fs::remove_dir(&path).unwrap();
     fs::rename(&backup, &path).unwrap();
-    assert_eq!(Vault::open_in(dir.path(), PASSPHRASE).unwrap().1, STATE);
+    assert_eq!(
+        Vault::open_in(dir.path(), PASSPHRASE).unwrap().1.as_slice(),
+        STATE
+    );
 }
 
 #[cfg(windows)]
@@ -135,16 +138,19 @@ fn failed_replacement_removes_only_the_temporary_file() {
 fn sharing_violation_preserves_the_committed_record() {
     let dir = tempdir().unwrap();
     let (mut vault, _) = Vault::open_in(dir.path(), PASSPHRASE).unwrap();
-    vault.save(STATE).unwrap();
+    vault.save(STATE.to_vec().into()).unwrap();
     let reader = OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(dir.path().join("vault.bin"))
         .unwrap();
-    assert!(vault.save(b"uncommitted").is_err());
+    assert!(vault.save(b"uncommitted".to_vec().into()).is_err());
     drop(reader);
     drop(vault);
-    assert_eq!(Vault::open_in(dir.path(), PASSPHRASE).unwrap().1, STATE);
+    assert_eq!(
+        Vault::open_in(dir.path(), PASSPHRASE).unwrap().1.as_slice(),
+        STATE
+    );
 }
 
 #[cfg(unix)]
