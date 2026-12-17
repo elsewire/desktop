@@ -21,11 +21,11 @@ jobs:
         shell: pwsh
         run: |
           $pins = @{
-            "libelsewire" = "95458524acf9748d0138694dc57db19305739186"
-            "protocol" = "1e9cd96fca6e9e3f58b0c43d2f97464591642c09"
+            "libelsewire" = "450a8fa71e4646e934386d39cbc9061dbfd1d9bc"
+            "protocol" = "ebd07eb8606ab9606f0496d17c733fe61be84ce3"
           }
           foreach ($repo in $pins.Keys) {
-            git clone --quiet --depth 1 --branch v0.6.0 "https://github.com/elsewire/$repo.git" $repo
+            git clone --quiet --depth 1 --branch v0.7.0 "https://github.com/elsewire/$repo.git" $repo
             if ($LASTEXITCODE -ne 0 -or (git -C $repo rev-parse HEAD) -ne $pins[$repo]) {
               throw "Unexpected revision for $repo"
             }
