@@ -535,6 +535,70 @@ fn failed_writes_stop_sends_and_receipts() {
 }
 
 #[test]
+fn slow_receipts_save_partial_progress_before_the_channel_timeout() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    server
+        .0
+        .borrow_mut()
+        .incoming
+        .extend((1..=4).map(|id| wire::Event {
+            cursor: id,
+            message: Some(wire::Message {
+                message_id: id,
+                sender: profile(PEER).account,
+                recipient: profile(1).account,
+                sender_username: "fern".into(),
+                text: "hello".into(),
+                request_id: vec![id as u8; 16],
+                accepted_at_ms: 1,
+                ..Default::default()
+            }),
+        }));
+    assert_eq!(engine.call(json!({"op":"poll"})).unwrap()["more"], true);
+    assert!(server.0.borrow().receipts.is_empty());
+
+    // Expire the simulated time budget immediately after the second receipt.
+    let transport = TimedTransport {
+        inner: &server,
+        expired: &|| server.0.borrow().receipts.len() == 2,
+        interrupted: Cell::new(false),
+    };
+    let reply = transport.execute(&engine.record.state, json!({"op":"poll"}));
+    let error = engine.accept(reply, None).unwrap_err();
+    assert_eq!(error, error_message("request_timeout"));
+    assert_eq!(server.0.borrow().receipts.len(), 2);
+
+    engine.handle(Action::Lock {});
+    let restored = server.open();
+    assert_eq!(restored.view.messages.len(), 4);
+    let mut receipts = server.0.borrow().receipts.clone();
+    receipts.sort_unstable();
+    assert_eq!(receipts, [1, 2, 3, 4]);
+}
+
+#[test]
+fn expired_turn_keeps_local_queue_and_resets_the_budget_for_retry() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    let calls = server.0.borrow().calls;
+    engine.rpc_deadline = Some(Instant::now());
+    let error = engine.run(send("delayed")).unwrap_err();
+    assert_eq!(error, error_message("request_timeout"));
+    assert_eq!(server.0.borrow().calls, calls);
+    assert!(engine.view.queued);
+    assert_eq!(engine.view.messages[0].status, "pending");
+    let id = engine.view.messages[0].request_id.clone();
+    let reply = engine.handle(Action::Retry {
+        request_id: id.clone(),
+    });
+    assert!(reply.error.is_empty(), "{}", reply.error);
+    assert_eq!(reply.messages[0].request_id, id);
+    assert_eq!(reply.messages[0].status, "accepted");
+    assert_eq!(server.0.borrow().sent.len(), 1);
+}
+
+#[test]
 fn restart_reconciles_pending_and_preserves_terminal_errors() {
     let server = Server::default();
     let mut engine = server.chat();

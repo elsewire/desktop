@@ -1,6 +1,6 @@
 [package]
 name = "elsewire-desktop"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 libelsewire = { path = "../libelsewire" }
+elsewire-protocol = { path = "../protocol" }
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.23"
 ring = "0.17"
@@ -24,6 +25,3 @@ cpal = "0.16"
 
 [profile.release]
 strip = true
-
-[dev-dependencies]
-elsewire-protocol = { path = "../protocol" }
