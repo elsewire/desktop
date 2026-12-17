@@ -35,7 +35,7 @@ python3 package.py ../tdesktop/out/Release/Elsewire ../Elsewire
 ../Elsewire/Elsewire
 ```
 
-The Rust worker uses the host C library and ALSA. Run on a compatible system.
+The Rust worker uses the host C library and ALSA. Run in a graphical session with GTK 3 and a D-Bus session bus. On Ubuntu 26.04, install `libgtk-3-0t64` and `dbus-x11` if missing.
 
 ## Windows x64
 

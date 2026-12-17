@@ -1309,3 +1309,29 @@
 +	}
  	return SeparateWindowThreadAvailable(id) && !SeparateWindowLocked(id);
  }
+--- a/Telegram/SourceFiles/mainwidget.cpp
++++ b/Telegram/SourceFiles/mainwidget.cpp
+@@ -7,4 +7,5 @@
+ */
+ #include "mainwidget.h"
++#include "elsewire/bridge.h"
+ 
+ #include "api/api_news_feed.h"
+@@ -1535,5 +1536,7 @@
+ 	}
+ 
+-	if (peerId && (OptionUseNewChatView.value() || params.fromNews)) {
++	// Only the stock HistoryWidget composer submits through the Elsewire worker.
++	if (peerId && !Elsewire::projected(peerId.value)
++			&& (OptionUseNewChatView.value() || params.fromNews)) {
+ 		const auto history = session().data().history(peerId);
+ 		if (showAtMsgId == ShowAndStartBotMsgId) {
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -314,4 +314,6 @@
+ , _botInfoLocalizations(
+ 	std::make_unique<Api::BotInfoLocalizations>()) {
++	// Elsewire restores dialogs locally and never requests an upstream page.
++	_initialDialogs = InitialDialogs::FirstPage;
+ 	crl::on_main(session, [=] {
+ 		// You can't use _session->lifetime() in the constructor,

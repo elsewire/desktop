@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Catch common Qt network bypasses in the actual prepared upstream tree."""
+"""Check chat routing and Qt networking in the prepared upstream tree."""
 
 import argparse
 import re
@@ -27,6 +27,16 @@ def check(root):
         if path.suffix in {".cpp", ".h"}:
             if (source / "elsewire" / path.name).read_bytes() != path.read_bytes():
                 raise ValueError(f"Unexpected native source {path.name}")
+    # The upstream modern chat composer would display local echoes without
+    # sending anything to the worker. Projected chats use HistoryWidget.
+    router = (source / "mainwidget.cpp").read_text(encoding="utf-8")
+    composer = (source / "history/history_widget.cpp").read_text(encoding="utf-8")
+    if not re.search(
+        r"if \(peerId && !Elsewire::projected\(peerId\.value\)\s+"
+        r"&& \(OptionUseNewChatView\.value\(\) \|\| params\.fromNews\)\)",
+        router,
+    ) or "Elsewire::send(peer.value, text," not in composer:
+        raise ValueError("Projected chats must route sends to the Elsewire worker")
     offline = source / "offline_network.h"
     if offline.read_bytes() != (DESKTOP / "packaging" / offline.name).read_bytes():
         raise ValueError("Offline manager mismatch")

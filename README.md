@@ -2,7 +2,7 @@
 
 Elsewire Desktop by **Zero HQ** connects a native Linux and Windows interface to a [self-hosted Elsewire instance](https://github.com/elsewire/standalone/tree/v0.8.0). Version 0.8.0 replaces the previous Rust interface with a modified [Telegram Desktop 7.5.3](https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.3) application. A separate Rust worker handles the encrypted vault, authentication, messages and audio. Elsewire is independent of Telegram and uses its own accounts and services.
 
-**Source preview.** The Qt test harness and real workers ran on Linux and under Wine. The workers exchanged cloud and Secret Chat text both ways. Full application linking, interactive testing on native Windows and physical audio remain unverified. Use disposable profiles and synthetic accounts. There are no public binaries.
+**Source preview.** The Qt test harness and real workers ran on Linux and under Wine. The workers exchanged cloud and Secret Chat text both ways. A full Linux diagnostic build sent text to a bot and displayed its reply through the native composer and history. The Windows worker and Qt harness passed on a Windows runner. The full Windows application and physical audio remain unverified. Use disposable profiles and synthetic accounts. There are no public binaries.
 
 ## Build and run
 
