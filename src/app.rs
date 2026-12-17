@@ -40,6 +40,7 @@ enum Pending {
     SecretSend(u64, String),
     Poll,
     Lock,
+    Logout,
     Account,
 }
 
@@ -153,6 +154,9 @@ impl App {
         {
             return;
         }
+        if matches!(action, Action::Lock | Action::Logout) {
+            self.private.call = None;
+        }
         // A background poll must not swallow a click or an Enter key. Keep at
         // most one local action and recheck the session when the reply arrives.
         if self.pending.is_some() {
@@ -169,6 +173,7 @@ impl App {
             Action::Send { peer, text } => Pending::Send(*peer, text.clone()),
             Action::Poll => Pending::Poll,
             Action::Lock => Pending::Lock,
+            Action::Logout => Pending::Logout,
             _ => Pending::Account,
         });
         if self.tx.try_send(action).is_err() {
@@ -289,6 +294,7 @@ impl App {
                 .and_then(|now| Duration::from_millis(deadline.max(0) as u64).checked_sub(now))
                 .unwrap_or_default();
             if remaining.is_zero() {
+                self.private.call = None;
                 if self.pending.is_none() {
                     self.submit(ctx, Action::Poll);
                 }

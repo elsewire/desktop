@@ -1,13 +1,16 @@
 //! Secret drafts, scroll positions and send actions stay separate from cloud state.
 use super::*;
+use crate::voice::{Call, Phase};
 use egui::{ScrollArea, TextEdit};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Pane {
     pub visible: bool,
     pub history: chat::History,
     peer: Option<u64>,
+    pub call: Option<Call>,
+    contacts: HashSet<u64>,
     card: String,
     verified: bool,
     drafts: HashMap<u64, String>,
@@ -24,6 +27,7 @@ fn draft_id(peer: u64) -> Id {
 
 impl Pane {
     pub fn open(&mut self, peer: Option<u64>) {
+        self.call = None;
         self.visible = true;
         self.peer = peer;
         self.card.clear();
@@ -43,9 +47,13 @@ impl Pane {
             self.drafts.remove(peer);
             ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(draft_id(*peer)));
         }
+        self.contacts
+            .retain(|peer| view.secret.peers.contains(peer));
         if self.peer.is_some_and(|id| view.secret.peers.contains(&id)) {
             self.card.clear();
             self.verified = false;
+        } else {
+            self.call = None;
         }
     }
 }
@@ -74,6 +82,7 @@ impl App {
             .peer
             .and_then(|id| self.view.peers.iter().find(|p| p.id == id))
         else {
+            self.private.call = None;
             egui::CentralPanel::default().show(ctx, |ui| self.private_contacts(ui));
             return;
         };
@@ -105,6 +114,9 @@ impl App {
             });
             return;
         }
+        if self.private.peer == Some(id) {
+            self.voice_panel(ctx, id);
+        }
         egui::TopBottomPanel::bottom("private-composer").show(ctx, |ui| {
             let ready = self.ready();
             let text = self.private.drafts.entry(id).or_default();
@@ -125,6 +137,83 @@ impl App {
                 self.submit(ctx, Action::SecretRetry(key));
             }
         });
+    }
+
+    fn voice_panel(&mut self, ctx: &Context, peer: u64) {
+        if self.confirm_logout
+            || matches!(self.pending, Some(Pending::Lock | Pending::Logout))
+            || matches!(self.deferred, Some(Action::Lock | Action::Logout))
+            || ctx.input(|i| !i.focused || i.viewport().minimized == Some(true))
+        {
+            self.private.call = None;
+            return;
+        }
+        let Some(expires) = self.view.expires_at_ms else {
+            self.private.call = None;
+            return;
+        };
+        let mut contact = self.private.contacts.contains(&peer);
+        if self.private.call.is_none() && self.pending.is_none() && self.ready() {
+            let (call, listener) = Call::new(ctx.clone(), peer, expires, contact);
+            self.private.call = Some(call);
+            self.submit(ctx, Action::Listen(listener));
+        }
+        let Some(call) = self.private.call.as_mut() else {
+            return;
+        };
+        let phase = call.phase();
+        let mut close = false;
+        egui::TopBottomPanel::top("voice").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| match phase {
+                Phase::Opening => { ui.label("Starting encrypted voice…"); }
+                Phase::Idle => {
+                    if ui.add(primary("Call")).clicked() {
+                        call.accept_or_dial();
+                        ctx.request_repaint();
+                    }
+                    ui.label("Keep this chat in focus on both devices.");
+                }
+                Phase::Ringing => {
+                    ui.colored_label(LIME, "Incoming encrypted call");
+                    if ui.add(primary("Answer")).clicked() {
+                        call.accept_or_dial();
+                        ctx.request_repaint();
+                    }
+                    close = ui.button("Decline").clicked();
+                }
+                Phase::Dialing => {
+                    ui.label("Calling…");
+                    close = ui.button("Hang up").clicked();
+                }
+                Phase::Connected { direct } => {
+                    let route = if direct { "Direct" } else { "Relay" };
+                    ui.colored_label(LIME, format!("Encrypted · {route}"));
+                    if ui.button(if call.muted() { "Unmute" } else { "Mute" }).clicked() {
+                        call.toggle_mute();
+                    }
+                    close = ui.button(RichText::new("Hang up").color(ALERT)).clicked();
+                }
+                Phase::DeviceError | Phase::Unavailable => {
+                    ui.colored_label(ALERT, if phase == Phase::DeviceError {
+                        "Check microphone access and audio devices."
+                    } else { "Voice unavailable." });
+                    close = ui.button("Retry voice").clicked();
+                }
+            });
+            if phase == Phase::Idle && ui.checkbox(&mut contact,
+                "Voice contact for this session · Mutual opt-in shares your local IP for direct calls").changed() {
+                if contact {
+                    self.private.contacts.insert(peer);
+                } else {
+                    self.private.contacts.remove(&peer);
+                }
+                close = true;
+            }
+        });
+        if close {
+            self.private.call = None;
+            ctx.request_repaint();
+        }
     }
 
     fn private_contacts(&mut self, ui: &mut Ui) {

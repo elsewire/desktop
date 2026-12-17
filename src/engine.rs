@@ -53,6 +53,7 @@ pub struct Engine {
     cooldown: Option<Instant>,
     expires: i64,
     view: View,
+    voice: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Engine {
@@ -151,6 +152,11 @@ impl Engine {
                     return Err("Choose an account other than your own.".into());
                 }
                 self.view.selected = Some(id);
+                Ok(())
+            }
+            (Screen::Chat, Listen(listener)) if self.view.secret.peers.contains(&listener.peer) => {
+                self.voice =
+                    listener.start(&self.record.origin, &self.record.state, self.voice.take());
                 Ok(())
             }
             (Screen::Chat, InitCard) => {
@@ -527,7 +533,7 @@ impl Engine {
     }
 }
 
-fn expired(expires: i64) -> bool {
+pub(crate) fn expired(expires: i64) -> bool {
     expires <= 0
         || !SystemTime::now()
             .duration_since(UNIX_EPOCH)
