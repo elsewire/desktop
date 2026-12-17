@@ -5,12 +5,13 @@ mod device;
 use self::device::Device;
 use crate::{
     model::{Action, Message, Peer, Screen, Secret, View},
-    vault::Vault,
+    vault::{MAX_RECORD, Vault},
     voice::{Call, Phase},
 };
 use elsewire_client::{Http, Transport, execute};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{self, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -22,6 +23,8 @@ const BAD_REPLY: &str = "The client returned an invalid response.";
 const EXPIRED: &str = "Your session expired. Sign in again.";
 const SAVE_ERROR: &str =
     "Could not confirm the vault update. Unlock again to check the saved state.";
+const RECORD_LIMIT: &str =
+    "Account data exceeds the 256 MiB vault limit. The previous vault was left intact.";
 const RECOVER: &str = "Sign in to the original account to recover pending messages.";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -30,6 +33,39 @@ struct Record {
     origin: String,
     state: String,
     device: Option<Device>,
+}
+
+// Measure escaped JSON before allocating. Growing a plaintext Vec can leave
+// copies behind and its spare capacity also has to be wiped at drop.
+#[derive(Default)]
+struct RecordSize(usize);
+
+impl Write for RecordSize {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_RECORD - self.0 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0 += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Record {
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        if self.state.is_empty() && self.device.is_none() {
+            return Ok(Zeroizing::default());
+        }
+        let mut size = RecordSize::default();
+        serde_json::to_writer(&mut size, self).map_err(|_| RECORD_LIMIT)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes.try_reserve_exact(size.0).map_err(|_| SAVE_ERROR)?;
+        serde_json::to_writer(&mut *bytes, self).map_err(|_| SAVE_ERROR)?;
+        Ok(bytes)
+    }
 }
 
 impl Drop for Record {
@@ -43,7 +79,7 @@ struct Challenge {
     device: Device,
 }
 
-type Save = dyn FnMut(&[u8]) -> Result<(), String>;
+type Save = dyn FnMut(Zeroizing<Vec<u8>>) -> Result<(), String>;
 
 #[derive(Default)]
 pub struct Engine {
@@ -129,10 +165,7 @@ impl Engine {
             ) => {
                 let (mut vault, data) = Vault::open(&passphrase)?;
                 drop(passphrase);
-                self.restore(
-                    Box::new(move |bytes| vault.save(bytes)),
-                    &Zeroizing::new(data),
-                )
+                self.restore(Box::new(move |bytes| vault.save(bytes)), data)
             }
             (Screen::Auth, Code { origin, email }) => {
                 let instance = self.registration(&origin)?;
@@ -279,8 +312,9 @@ impl Engine {
                 Ok(())
             }
             (Screen::Chat, Retry { request_id: id }) => {
-                // A lost acknowledgement may already be in the inbox.
-                if self.poll()? {
+                // A lost acknowledgement may already be in the cloud inbox.
+                // Secret Chat availability has no bearing on this send.
+                if self.poll_cloud()? {
                     return Err("Still catching up. Retry once sync finishes.".into());
                 }
                 if self
@@ -293,7 +327,7 @@ impl Engine {
                 }
                 Ok(())
             }
-            (Screen::Chat, Poll { .. }) => self.poll().map(|_| ()),
+            (Screen::Chat, Poll { .. }) => self.poll(),
             _ => Err("That action is no longer available.".into()),
         }
     }
@@ -353,9 +387,11 @@ impl Engine {
         }
     }
 
-    fn restore(&mut self, save: Box<Save>, bytes: &[u8]) -> Result<(), String> {
+    fn restore(&mut self, save: Box<Save>, bytes: Zeroizing<Vec<u8>>) -> Result<(), String> {
         if !bytes.is_empty() {
-            let record: Record = serde_json::from_slice(bytes).map_err(|_| BAD_RECORD)?;
+            let record: Record = serde_json::from_slice(&bytes).map_err(|_| BAD_RECORD)?;
+            // Release the decrypted snapshot before the client builds a full view.
+            drop(bytes);
             if let Some(device) = &record.device {
                 device.public_key().map_err(|_| BAD_RECORD)?;
             }
@@ -370,7 +406,12 @@ impl Engine {
         if self.record.state.is_empty() {
             return Ok(());
         }
-        if self.call(json!({"op":"view"})).is_err() {
+        if let Err(error) = self.call(json!({"op":"view"})) {
+            // A format upgrade can fail to commit a valid account. Preserve
+            // the storage error if the commit already locked the session.
+            if self.save.is_none() {
+                return Err(error);
+            }
             return self.lock_error(BAD_RECORD);
         }
         if self.view.screen == Screen::Chat {
@@ -386,27 +427,29 @@ impl Engine {
         if expired(self.expires) {
             return self.expire();
         }
-        self.poll().map(|_| ())
+        self.poll()
     }
 
     // Bound a worker turn so a busy inbox cannot starve lock or sign-out.
-    fn poll(&mut self) -> Result<bool, String> {
+    fn poll_cloud(&mut self) -> Result<bool, String> {
         self.check_delay()?;
-
-        let mut more = false;
         for _ in 0..2 {
-            more = self.call(json!({"op":"poll"}))?["more"] == true;
-            if !more {
-                break;
+            if self.call(json!({"op":"poll"}))?["more"] != true {
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    fn poll(&mut self) -> Result<(), String> {
+        let mut more = self.poll_cloud()?;
         if !self.view.secret.peers.is_empty() {
             more |= self.call(json!({"op":"secret_poll"}))?["more"] == true;
         }
         if more {
             self.view.notice = "Catching up on messages…".into();
         }
-        Ok(more)
+        Ok(())
     }
 
     fn check_delay(&self) -> Result<(), String> {
@@ -578,15 +621,11 @@ impl Engine {
     }
 
     fn persist(&mut self) -> Result<(), String> {
-        let bytes = if self.record.state.is_empty() && self.record.device.is_none() {
-            Zeroizing::new(Vec::new())
-        } else {
-            let Ok(bytes) = serde_json::to_vec(&self.record) else {
-                return self.lock_error(SAVE_ERROR);
-            };
-            Zeroizing::new(bytes)
+        let bytes = match self.record.encode() {
+            Ok(bytes) => bytes,
+            Err(error) => return self.lock_error(error),
         };
-        if self.save.as_mut().is_none_or(|save| save(&bytes).is_err()) {
+        if self.save.as_mut().is_none_or(|save| save(bytes).is_err()) {
             return self.lock_error(SAVE_ERROR);
         }
         Ok(())

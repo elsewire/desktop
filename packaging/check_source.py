@@ -3,6 +3,7 @@
 
 import argparse
 import re
+import tomllib
 from pathlib import Path
 
 DESKTOP = Path(__file__).resolve().parents[1]
@@ -20,6 +21,16 @@ NETWORK = re.compile(
 def check(root):
     telegram = root / "Telegram"
     source = telegram / "SourceFiles"
+    version = tomllib.loads((DESKTOP / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    header = (source / "core/version.h").read_text(encoding="utf-8")
+    resources = (telegram / "Resources/winrc/Telegram.rc").read_bytes()
+    if f'AppVersionStr = "{version}";' not in header:
+        raise ValueError("Desktop and worker versions differ")
+    for field in ("FileVersion", "ProductVersion"):
+        numeric = f"{field.upper()} {version.replace('.', ',')},0".encode()
+        label = f'VALUE "{field}", "{version}.0"'.encode()
+        if numeric not in resources or label not in resources:
+            raise ValueError(f"Unexpected Windows {field}")
     for name in ("LEGAL", "LICENSE", "NOTICE.md", "LICENSE-APACHE", "BUILDING.md"):
         if (root / name).read_bytes() != (DESKTOP / name).read_bytes():
             raise ValueError(f"Unexpected {name} in prepared source")
