@@ -507,3 +507,102 @@ fn narrow_secret_chat_copies_only_the_public_card_and_pages_history() {
     assert_eq!(copied, ["synthetic public card"]);
     assert!(w.commands.try_recv().is_err());
 }
+
+#[test]
+fn foreground_voice_requires_a_pair_and_separate_contact_consent() {
+    use crate::voice::Phase;
+    let mut w = Window::new();
+    w.narrow = true;
+    let mut view = chat();
+    view.expires_at_ms = Some(i64::MAX);
+    view.selected = Some(5);
+    w.views.send(view.clone()).unwrap();
+    w.frame(vec![]);
+    assert!(w.commands.try_recv().is_err());
+    w.app.private.open(Some(5));
+    w.frame(vec![]);
+    assert!(w.commands.try_recv().is_err());
+    view.secret.peers.push(5);
+    view.selected = None;
+    w.views.send(view.clone()).unwrap();
+    w.frame(vec![]);
+    let Action::Listen(listener) = w.commands.try_recv().unwrap() else {
+        panic!("no listener")
+    };
+    assert_eq!(listener.peer, 5);
+    assert!(!listener.contact);
+    listener.publish(Phase::Idle).unwrap();
+    w.views.send(view.clone()).unwrap();
+    w.frame(vec![]);
+    let mut checkbox = None;
+    for shape in w.frame(vec![]).shapes {
+        if let egui::Shape::Text(text) = shape.shape
+            && text.galley.text().starts_with("Voice contact")
+        {
+            assert!(text.galley.text().contains("local IP"));
+            assert!(shape.clip_rect.contains_rect(text.visual_bounding_rect()));
+            checkbox = Some(text.visual_bounding_rect().center());
+        }
+    }
+    let pos = checkbox.unwrap();
+    for pressed in [true, false] {
+        w.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    w.frame(vec![]);
+    assert!(listener.publish(Phase::Ringing).is_err());
+    let Action::Listen(second) = w.commands.try_recv().unwrap() else {
+        panic!("no consent update")
+    };
+    assert!(second.contact);
+    second.publish(Phase::Connected { direct: false }).unwrap();
+    w.views.send(view).unwrap();
+    w.frame(vec![]);
+    let output = w.frame(vec![]);
+    for label in ["Encrypted · Relay", "Mute", "Hang up"] {
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == label && s.clip_rect.contains_rect(t.visual_bounding_rect()))),
+            "Missing {label}"
+        );
+    }
+    w.key(Key::L, Modifiers::CTRL);
+    assert!(second.publish(Phase::Idle).is_err());
+    assert!(matches!(w.commands.try_recv(), Ok(Action::Lock)));
+}
+
+#[test]
+fn foreground_voice_closes_when_the_peer_or_deadline_disappears() {
+    for lose_peer in [true, false] {
+        let mut w = Window::new();
+        let mut view = chat();
+        view.expires_at_ms = Some(i64::MAX);
+        view.selected = Some(5);
+        view.secret.peers.push(5);
+        w.views.send(view.clone()).unwrap();
+        w.frame(vec![]);
+        let Action::Listen(listener) = w.commands.try_recv().unwrap() else {
+            panic!("no listener")
+        };
+        listener.publish(crate::voice::Phase::Idle).unwrap();
+        view.selected = None;
+        if lose_peer {
+            view.peers = Arc::default();
+        } else {
+            view.expires_at_ms = None;
+        }
+        w.views.send(view).unwrap();
+        w.frame(vec![]);
+        assert!(listener.publish(crate::voice::Phase::Ringing).is_err());
+    }
+}

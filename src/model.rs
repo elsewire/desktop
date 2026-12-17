@@ -30,6 +30,7 @@ pub enum Action {
     },
     Retry(String),
     InitCard,
+    Listen(crate::voice::Listener),
     Pair {
         peer: u64,
         card: String,

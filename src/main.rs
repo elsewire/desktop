@@ -4,6 +4,7 @@ mod app;
 mod engine;
 mod model;
 mod vault;
+mod voice;
 
 use std::sync::mpsc;
 
