@@ -354,3 +354,156 @@ fn failed_unlock_accepts_a_fresh_passphrase() {
     w.frame(vec![]);
     w.unlock();
 }
+
+#[test]
+fn preference_only_routes_new_chats_and_preserves_cloud_history() {
+    let mut view = chat();
+    assert!(!private::prefers_private(&view, 5));
+    view.secret.enabled = true;
+    assert!(private::prefers_private(&view, 5));
+    view.messages = vec![Message {
+        peer: 5,
+        text: "cloud".into(),
+        outgoing: false,
+        request_id: String::new(),
+        status: "delivered".into(),
+    }]
+    .into();
+    assert!(!private::prefers_private(&view, 5));
+    assert!(private::prefers_private(&view, 4));
+}
+
+#[test]
+fn secret_composer_never_falls_back_to_cloud() {
+    let mut w = Window::new();
+    let mut view = chat();
+    view.secret.peers.push(5);
+    view.selected = Some(5);
+    w.views.send(view).unwrap();
+    w.frame(vec![]);
+    assert!(w.app.private.visible);
+    w.ctx
+        .memory_mut(|m| m.request_focus(Id::new(("secret-draft", 5_u64))));
+    w.input("private 🐾", Key::Enter);
+    assert!(
+        matches!(w.commands.try_recv(),Ok(Action::SecretSend{peer:5,text}) if text=="private 🐾")
+    );
+    w.receive(Screen::Locked);
+    assert!(!w.app.private.visible);
+}
+
+#[test]
+fn secret_deadline_hides_cached_view_even_during_a_dialog() {
+    let mut w = Window::new();
+    let mut view = chat();
+    view.secret.peers.push(5);
+    view.selected = Some(5);
+    w.views.send(view).unwrap();
+    w.frame(vec![]);
+    w.app.confirm_logout = true;
+    w.app.view.expires_at_ms = Some(1);
+    let output = w.frame(vec![]);
+    let mut expired = false;
+    for shape in output.shapes {
+        if let egui::Shape::Text(text) = shape.shape {
+            let label = text.galley.text();
+            expired |= label == "Session expired";
+            assert!(!label.contains("peer5") && !label.contains("Encrypted message"));
+        }
+    }
+    assert!(expired);
+    assert!(matches!(w.commands.try_recv(), Ok(Action::Poll)));
+    w.receive(Screen::Auth);
+    assert!(!w.app.private.visible && !w.app.confirm_logout);
+}
+
+#[test]
+fn secret_lock_cancels_deferred_send_and_forgets_undo() {
+    let mut w = Window::new();
+    let mut view = chat();
+    view.secret.peers.push(5);
+    view.selected = Some(5);
+    w.views.send(view).unwrap();
+    w.frame(vec![]);
+    let id = Id::new(("secret-draft", 5_u64));
+    w.ctx.memory_mut(|m| m.request_focus(id));
+    w.poll();
+    w.input("private draft", Key::Enter);
+    assert!(matches!(w.app.deferred, Some(Action::SecretSend { .. })));
+    w.key(Key::L, Modifiers::CTRL);
+    w.views.send(chat()).unwrap();
+    w.frame(vec![]);
+    assert!(matches!(w.commands.try_recv(), Ok(Action::Lock)));
+    w.receive(Screen::Locked);
+    assert!(!w.app.private.visible);
+    assert!(egui::TextEdit::load_state(&w.ctx, id).is_none());
+}
+
+#[test]
+fn narrow_secret_chat_copies_only_the_public_card_and_pages_history() {
+    let mut w = Window::new();
+    w.narrow = true;
+    let mut view = chat();
+    view.secret.peers.push(5);
+    view.selected = Some(5);
+    view.secret.card = "synthetic public card".into();
+    view.secret.messages = (0..101)
+        .map(|i| Message {
+            peer: 5,
+            outgoing: true,
+            text: format!("private {i}"),
+            status: "accepted".into(),
+            request_id: format!("test-{i}"),
+        })
+        .collect();
+    w.views.send(view).unwrap();
+    w.frame(vec![]);
+    let mut expected = vec![
+        "Back to cloud",
+        "Copy my public card",
+        "Contacts",
+        "Send",
+        "Encrypted message",
+    ];
+    let mut copy = None;
+    for shape in w.frame(vec![]).shapes {
+        if let egui::Shape::Text(text) = shape.shape {
+            let label = text.galley.text();
+            if expected.contains(&label) {
+                assert!(
+                    shape.clip_rect.contains_rect(text.visual_bounding_rect()),
+                    "Clipped control {label}"
+                );
+                expected.retain(|candidate| *candidate != label);
+            }
+            if label == "Copy my public card" {
+                copy = Some(text.visual_bounding_rect().center());
+            }
+            assert_ne!(label, "private 0");
+        }
+    }
+    assert!(expected.is_empty(), "Missing controls {expected:?}");
+    let pos = copy.unwrap();
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![Event::PointerMoved(pos), pointer(true)]);
+    let output = w.frame(vec![pointer(false)]);
+    let copied: Vec<_> = output
+        .platform_output
+        .commands
+        .into_iter()
+        .filter_map(|command| {
+            if let egui::OutputCommand::CopyText(text) = command {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(copied, ["synthetic public card"]);
+    assert!(w.commands.try_recv().is_err());
+}

@@ -11,6 +11,11 @@ pub(super) struct Inbox {
     lookup: String,
     selected: Option<u64>,
     drafts: HashMap<u64, String>,
+    pub(super) history: History,
+}
+
+#[derive(Default)]
+pub(super) struct History {
     messages: HashMap<u64, Vec<usize>>,
     earlier: HashMap<u64, usize>,
 }
@@ -24,13 +29,6 @@ impl Inbox {
         self.selected = Some(peer);
         ctx.memory_mut(|m| m.request_focus(composer_id(peer)));
         ctx.request_repaint();
-    }
-
-    pub(super) fn index(&mut self, messages: &[Message]) {
-        self.messages.clear();
-        for (index, message) in messages.iter().enumerate() {
-            self.messages.entry(message.peer).or_default().push(index);
-        }
     }
 
     pub(super) fn update(&mut self, ctx: &Context, view: &mut View, pending: Option<Pending>) {
@@ -116,7 +114,7 @@ impl App {
     pub(super) fn chat(&mut self, ctx: &Context) {
         let wide = ctx.content_rect().width() >= 760.;
         if !self.confirm_logout {
-            if shortcut(ctx, Key::K) {
+            if !self.private.visible && shortcut(ctx, Key::K) {
                 if !wide {
                     self.inbox.selected = None;
                 }
@@ -161,9 +159,32 @@ impl App {
                         .selectable(true),
                 )
                 .on_hover_text(&self.view.me);
+                ui.horizontal_wrapped(|ui| {
+                    if !self.private.visible
+                        && ui
+                            .add_enabled(self.ready(), egui::Button::new("Secret Chats"))
+                            .clicked()
+                    {
+                        self.private.open(self.inbox.selected);
+                    }
+                    let mut enabled = self.view.secret.enabled;
+                    if ui
+                        .add_enabled(
+                            self.ready(),
+                            egui::Checkbox::new(&mut enabled, "Start new chats as secret"),
+                        )
+                        .changed()
+                    {
+                        self.submit(ctx, Action::PreferSecret(enabled));
+                    }
+                });
                 feedback(ui, &self.view);
             });
 
+        if self.private.visible {
+            self.private_chat(ctx);
+            return;
+        }
         if wide {
             egui::SidePanel::left("inbox")
                 .frame(panel(PANEL))
@@ -187,7 +208,11 @@ impl App {
                             ctx.request_repaint();
                         }
                         if let Some(p) = self.view.peers.iter().find(|p| p.id == peer) {
-                            identity(ui, p, format!("@{}   ·   ID {}", p.username, p.id));
+                            identity(
+                                ui,
+                                p,
+                                format!("@{}   ·   Cloud   ·   ID {}", p.username, p.id),
+                            );
                         }
                     });
                 });
@@ -243,6 +268,7 @@ impl App {
                 for peer in self.view.peers.iter() {
                     let latest = self
                         .inbox
+                        .history
                         .messages
                         .get(&peer.id)
                         .and_then(|list| list.last())
@@ -282,7 +308,11 @@ impl App {
                         .on_hover_text(format!("@{}   ·   ID {}", peer.username, peer.id))
                         .clicked()
                     {
-                        self.inbox.open(ui.ctx(), peer.id);
+                        if private::prefers_private(&self.view, peer.id) {
+                            self.private.open(Some(peer.id));
+                        } else {
+                            self.inbox.open(ui.ctx(), peer.id);
+                        }
                     }
                 }
             });
@@ -292,69 +322,122 @@ impl App {
         let ready = self.ready();
         let text = self.inbox.drafts.entry(peer).or_default();
         let id = composer_id(peer);
-        let mut send = false;
-        ui.horizontal(|ui| {
-            let input_width = ui.available_width() - 100.;
-            let input = ScrollArea::vertical()
-                .id_salt(id)
-                .max_height(122.)
-                .max_width(input_width)
-                .show(ui, |ui| {
-                    ui.add(
-                        TextEdit::multiline(text)
-                            .id(id)
-                            .hint_text("Write a message")
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(1)
-                            .margin(10)
-                            .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
-                    )
-                })
-                .inner;
-            // Enter can also open a conversation earlier in this frame. Never
-            // send a saved draft with the same keystroke that revealed it.
-            let enter = input.has_focus() && !input.gained_focus() && ui.input(|i| i.events.iter().any(|e| matches!(e,
-                egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()
-            )));
-            let enabled = ready && !text.is_empty() && draft_error(text).is_none();
-            send = ui
-                .add_enabled(enabled, primary("Send").min_size(vec2(80., 38.)))
-                .clicked()
-                || (enabled && enter);
-        });
-        if let Some(error) = draft_error(text) {
-            ui.colored_label(ALERT, error);
-        } else {
-            ui.label(
-                RichText::new(format!(
-                    "Enter to send    ·    Shift+Enter for a new line    ·    {} / {LIMIT} bytes",
-                    text.len()
-                ))
-                .size(13.)
-                .color(MUTED),
-            );
-        }
-        if send {
-            let text = text.clone();
-            ui.memory_mut(|m| m.request_focus(id));
+        if let Some(text) = draft_editor(ui, id, text, ready, "Write a message") {
             self.submit(ui.ctx(), Action::Send { peer, text });
         }
     }
 
     fn history(&mut self, ui: &mut Ui, peer: u64) {
-        let Some(rows) = self.inbox.messages.get(&peer) else {
+        let ready = self.ready();
+        let scroll_id = Id::new(("messages", peer));
+        if let Some(id) = self
+            .inbox
+            .history
+            .show(ui, peer, scroll_id, &self.view.messages, ready)
+        {
+            self.submit(ui.ctx(), Action::Retry(id));
+        }
+    }
+}
+
+pub(super) fn draft_editor(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    ready: bool,
+    hint: &str,
+) -> Option<String> {
+    let mut send = false;
+    ui.horizontal(|ui| {
+        let input_width = ui.available_width() - 100.;
+        let input = ScrollArea::vertical()
+            .id_salt(id)
+            .max_height(122.)
+            .max_width(input_width)
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(text)
+                        .id(id)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1)
+                        .margin(10)
+                        .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
+                )
+            })
+            .inner;
+        // Enter can also open a conversation earlier in this frame. Never
+        // send a saved draft with the same keystroke that revealed it.
+        let enter = input.has_focus()
+            && !input.gained_focus()
+            && ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event,
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if modifiers.is_none()
+                    )
+                })
+            });
+        let enabled = ready && !text.is_empty() && draft_error(text).is_none();
+        send = ui
+            .add_enabled(enabled, primary("Send").min_size(vec2(80., 38.)))
+            .clicked()
+            || (enabled && enter);
+    });
+    if let Some(error) = draft_error(text) {
+        ui.colored_label(ALERT, error);
+    } else {
+        ui.label(
+            RichText::new(format!(
+                "Enter to send    ·    Shift+Enter for a new line    ·    {} / {LIMIT} bytes",
+                text.len()
+            ))
+            .size(13.)
+            .color(MUTED),
+        );
+    }
+    if send {
+        let text = text.clone();
+        ui.memory_mut(|m| m.request_focus(id));
+        Some(text)
+    } else {
+        None
+    }
+}
+
+impl History {
+    pub(super) fn index(&mut self, messages: &[Message]) {
+        self.messages.clear();
+        for (index, message) in messages.iter().enumerate() {
+            self.messages.entry(message.peer).or_default().push(index);
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        peer: u64,
+        scroll_id: Id,
+        messages: &[Message],
+        ready: bool,
+    ) -> Option<String> {
+        let Some(rows) = self.messages.get(&peer) else {
             ui.vertical_centered(|ui| {
                 ui.add_space(36.);
                 ui.heading("No messages yet");
                 ui.colored_label(MUTED, "Check the username above before sending.");
             });
-            return;
+            return None;
         };
-        let ready = self.ready();
-        let count = self.inbox.earlier.entry(peer).or_insert(PAGE);
+        let count = self.earlier.entry(peer).or_insert(PAGE);
         let mut retry = None;
         ScrollArea::vertical()
-            .id_salt(("messages", peer))
+            .id_salt(scroll_id)
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -363,15 +446,13 @@ impl App {
                     *count += PAGE;
                 }
                 for &index in &rows[start..] {
-                    let message = &self.view.messages[index];
+                    let message = &messages[index];
                     if bubble(ui, message, ready) {
                         retry = Some(message.request_id.clone());
                     }
                 }
             });
-        if let Some(id) = retry {
-            self.submit(ui.ctx(), Action::Retry(id));
-        }
+        retry
     }
 }
 
