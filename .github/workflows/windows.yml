@@ -1,6 +1,9 @@
 name: Windows
 
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -18,11 +21,11 @@ jobs:
         shell: pwsh
         run: |
           $pins = @{
-            "libelsewire" = "cee6ef22979600ef65627dc72db998ace8c9ef82"
-            "protocol" = "c30149a767215097e9cc9a77e51f06d3ee74e5d0"
+            "libelsewire" = "95458524acf9748d0138694dc57db19305739186"
+            "protocol" = "1e9cd96fca6e9e3f58b0c43d2f97464591642c09"
           }
           foreach ($repo in $pins.Keys) {
-            git clone --quiet --depth 1 --branch v0.4.0 "https://github.com/elsewire/$repo.git" $repo
+            git clone --quiet --depth 1 --branch v0.6.0 "https://github.com/elsewire/$repo.git" $repo
             if ($LASTEXITCODE -ne 0 -or (git -C $repo rev-parse HEAD) -ne $pins[$repo]) {
               throw "Unexpected revision for $repo"
             }

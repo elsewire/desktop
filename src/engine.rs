@@ -153,6 +153,51 @@ impl Engine {
                 self.view.selected = Some(id);
                 Ok(())
             }
+            (Screen::Chat, InitCard) => {
+                self.call(json!({"op":"secret_init"}))?;
+                Ok(())
+            }
+            (Screen::Chat, Pair { peer, card }) => {
+                self.check_delay()?;
+                let username = self
+                    .view
+                    .peers
+                    .iter()
+                    .find(|p| p.id == peer)
+                    .ok_or("Look up the recipient first.")?
+                    .username
+                    .clone();
+                let lookup = self.call(json!({"op":"lookup","username":username}))?;
+                if lookup["found"]["id"].as_u64() != Some(peer) {
+                    return Err("The username changed. Look up the recipient again.".into());
+                }
+                self.call(json!({"op":"secret_pair","peer":peer,"card":card.trim()}))
+                    .map_err(|error| {
+                        if error == error_message("invalid_request") {
+                            "Check the device card, server and recipient.".into()
+                        } else {
+                            error
+                        }
+                    })?;
+                self.view.notice = "Verified device paired.".into();
+                Ok(())
+            }
+            (Screen::Chat, PreferSecret(enabled)) => {
+                self.call(json!({"op":"secret_preference","enabled":enabled}))?;
+                Ok(())
+            }
+            (Screen::Chat, SecretSend { peer, text }) => {
+                let queued = self.call(json!({"op":"secret_queue","peer":peer,"text":text}))?;
+                self.view.queued = true;
+                self.check_delay()?;
+                self.call(json!({"op":"secret_retry","request_id":queued["request_id"]}))?;
+                Ok(())
+            }
+            (Screen::Chat, SecretRetry(id)) => {
+                self.check_delay()?;
+                self.call(json!({"op":"secret_retry","request_id":id}))?;
+                Ok(())
+            }
             (Screen::Chat, Send { peer, text }) => {
                 if text.trim().is_empty() || text.contains('\0') || text.len() > 4096 {
                     return Err("Enter a nonblank message of up to 4096 UTF-8 bytes without NUL characters.".into());
@@ -277,13 +322,21 @@ impl Engine {
     // Bound a worker turn so a busy inbox cannot starve lock or sign-out.
     fn poll(&mut self) -> Result<bool, String> {
         self.check_delay()?;
+
+        let mut more = false;
         for _ in 0..2 {
-            if self.call(json!({"op":"poll"}))?["more"] != true {
-                return Ok(false);
+            more = self.call(json!({"op":"poll"}))?["more"] == true;
+            if !more {
+                break;
             }
         }
-        self.view.notice = "Catching up on messages…".into();
-        Ok(true)
+        if !self.view.secret.peers.is_empty() {
+            more |= self.call(json!({"op":"secret_poll"}))?["more"] == true;
+        }
+        if more {
+            self.view.notice = "Catching up on messages…".into();
+        }
+        Ok(more)
     }
 
     fn check_delay(&self) -> Result<(), String> {
@@ -369,8 +422,8 @@ impl Engine {
                         queued: self.view.queued,
                         ..View::default()
                     };
-                } else {
-                    self.project(&mut response)?;
+                } else if self.project(&mut response).is_err() {
+                    return self.lock_error(BAD_REPLY);
                 }
             } else {
                 self.view = View {
@@ -404,6 +457,9 @@ impl Engine {
             me["instance"].as_str().ok_or(BAD_REPLY)?,
             self.record.origin
         );
+        self.view.secret =
+            serde_json::from_value(response["secret"].take()).map_err(|_| BAD_REPLY)?;
+        self.view.expires_at_ms = Some(self.expires);
         self.view.screen = Screen::Chat;
         self.view.can_discard = false;
         self.view.peers = response["peers"]
@@ -463,7 +519,7 @@ impl Engine {
         Ok(())
     }
 
-    fn lock_error(&mut self, message: &str) -> Result<(), String> {
+    fn lock_error<T>(&mut self, message: &str) -> Result<T, String> {
         let queued = self.view.queued;
         *self = Self::default();
         self.view.queued = queued;

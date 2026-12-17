@@ -1,8 +1,8 @@
 # Elsewire Desktop
 
-Exchange direct text messages with other accounts on your Elsewire instance from Linux or Windows. This Rust client by **Zero HQ** works with [Android 0.4.0](https://github.com/elsewire/android/tree/v0.4.0) and the existing [self-hosted stack](https://github.com/elsewire/standalone/tree/v0.5.0).
+Send cloud messages or pair two logins for end-to-end encrypted direct text on Linux and Windows. This Rust client by **Zero HQ** uses the [self-hosted stack](https://github.com/elsewire/standalone/tree/v0.6.0). Use [Android](https://github.com/elsewire/android/tree/v0.6.0) for files, groups, channels, profile management, key files and passkeys.
 
-**0.5.0 is a source preview.** Use disposable accounts on a private test server. The operator can read messages. Elsewire has no end-to-end encryption. For files, groups, channels, profile management, key files and passkeys, use Android.
+**0.6.0 is a source preview.** Use disposable accounts on a private server. The operator can read cloud messages. No public binaries are included.
 
 ## Build and run
 
@@ -11,18 +11,18 @@ Use Git, Rust 1.100.1 with Cargo and `protoc` 3.21.12 on your PATH. You need a g
 - **Linux x86_64** · Use a C toolchain and pkg-config. On Ubuntu 26.04 with X11, check that `libxkbcommon-x11-0` is installed if the window fails to open.
 - **Windows x64** · For the MSVC build, use the Rust MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK.
 
-Start in an empty directory. Cargo expects all three checkouts side by side. If you already built Standalone, reuse its two 0.4.0 checkouts and clone only Desktop alongside them.
+Start in an empty directory. Cargo expects all three checkouts side by side. If you already built Standalone, reuse its protocol and libelsewire 0.6.0 checkouts and clone only Desktop alongside them.
 
 ```sh
-git clone --branch v0.4.0 https://github.com/elsewire/protocol.git
-git clone --branch v0.4.0 https://github.com/elsewire/libelsewire.git
-git clone --branch v0.5.0 https://github.com/elsewire/desktop.git
+git clone --branch v0.6.0 https://github.com/elsewire/protocol.git
+git clone --branch v0.6.0 https://github.com/elsewire/libelsewire.git
+git clone --branch v0.6.0 https://github.com/elsewire/desktop.git
 cd desktop
 cargo test --locked --release
 cargo run --locked --release
 ```
 
-Direct text worked in both directions between each pair of an Android emulator, Ubuntu 26.04 under KVM with X11 and a Windows GNU build under Wine 10. The [Windows workflow](https://github.com/elsewire/desktop/actions/workflows/windows.yml) runs the MSVC tests, including headless UI interactions, builds the executable and checks startup with `--version`. Native Windows graphics and Wayland remain unverified.
+Two Linux clients exchanged Secret Chat text through the graphical interface. The [Windows workflow](https://github.com/elsewire/desktop/actions/workflows/windows.yml) covers MSVC tests, a build and startup with `--version`. Interactive checks on native Windows and Wayland remain open.
 
 ## Send a first message
 
@@ -33,15 +33,27 @@ Direct text worked in both directions between each pair of an Android emulator, 
 
 Use the same server origin on every client. HTTP is allowed only on loopback. On another machine or VM, forward the gateway to the same local port over a private tunnel or use HTTPS. Keep Mailpit private.
 
-The open chat checks for updates about every three seconds when idle. **Ctrl+R** refreshes immediately. Desktop saves outgoing text before sending. If a message stays **Pending** after reconnecting, use **Retry** to reuse its original request ID. **Delivered** confirms receipt by a client. It says nothing about whether someone read the message.
+The open chat checks for updates about every three seconds when idle. **Ctrl+R** refreshes immediately. Desktop saves outgoing text before sending. If a message stays **Pending** after reconnecting, use **Retry** to reuse its original request ID. In a cloud chat, **Delivered** confirms receipt by a client. It says nothing about whether someone read the message.
+
+## Secret Chats
+
+Use two trusted devices signed in to different accounts on the same 0.6.0 instance. On **each** device, follow these steps.
+
+1. Find the exact username with **Ctrl+K**, open **Secret Chats** and choose **Create my device card**. Select **Copy my public card**.
+2. Exchange the cards in person or through an independently authenticated channel. Paste the other card and check the account ID and full card with your contact. Never trust a card received only through this server. Confirm the check and choose **Pair this device**.
+3. Look for **Verified device · End-to-end encrypted** before sending. Use **Retry** for pending messages. **Accepted** means the server acknowledged storage. Secret Chats have no delivery or read receipts.
+
+**Start new chats as secret** is off by default. Existing cloud conversations still open normally. Use **Secret Chats** to reach the separate encrypted history for the same contact. A paired contact without cloud history still opens the encrypted chat after you turn the preference off.
+
+Keys and history stay in this vault for one login, up to 30 days. Signing out, replacing the login, expiry or losing the vault ends access. To replace a pinned card, both sides need new sessions and a fresh exchange. The server sees account and mailbox IDs, request IDs, sizes and timing. This preview has no external security audit, forward secrecy, rollback protection or secure erasure guarantee.
 
 ## Protect the local profile
 
 The vault holds one account, including its session, device key when present, conversations and pending messages. Argon2id derives the encryption key from the passphrase. ChaCha20-Poly1305 protects the saved snapshot, up to 256 MiB. An unlocked process can read it, and an older valid snapshot can still be restored.
 
-- **Lock** (Ctrl+L) keeps the saved state. A send already in progress can finish. After session expiry, sign in to the same account on the same origin and instance to recover pending messages.
+- **Lock** (Ctrl+L) keeps the saved state. A send already in progress can finish. After session expiry, sign in to the same account on the same origin and instance to recover pending **cloud** messages.
 - **Sign out and clear** removes local conversations and unsent messages. If the server cannot confirm revocation, the remote session may remain valid until expiry.
-- Close all copies before backing up or restoring the whole profile. On Linux, look in `$XDG_DATA_HOME/elsewire` (default `~/.local/share/elsewire`). On Windows, look under `%LOCALAPPDATA%\Elsewire`. If saving fails, check free space and permissions before reopening the vault.
+- Keep the vault on this device. Anyone who can unlock a copy can use the same session and chat keys. On Linux, look in `$XDG_DATA_HOME/elsewire` (default `~/.local/share/elsewire`). On Windows, look under `%LOCALAPPDATA%\Elsewire`. If saving fails, check free space and permissions before reopening the vault.
 
 Send focused pull requests with the checks you ran. Include a regression test for changes to local persistence or message delivery.
 

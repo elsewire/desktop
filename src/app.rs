@@ -2,10 +2,11 @@ use crate::model::{Action, Screen, View};
 use eframe::egui::{self, Color32, Context, Id, Key, Modifiers, RichText, Ui};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod auth;
 mod chat;
+mod private;
 
 const INK: Color32 = Color32::from_rgb(15, 16, 18);
 const PANEL: Color32 = Color32::from_rgb(26, 28, 31);
@@ -28,6 +29,7 @@ pub struct App {
     next_poll: Instant,
     form: auth::Form,
     inbox: chat::Inbox,
+    private: private::Pane,
     confirm_logout: bool,
 }
 
@@ -35,6 +37,7 @@ enum Pending {
     Code,
     Lookup,
     Send(u64, String),
+    SecretSend(u64, String),
     Poll,
     Lock,
     Account,
@@ -125,6 +128,7 @@ impl App {
             next_poll: Instant::now(),
             form: auth::Form::default(),
             inbox: chat::Inbox::default(),
+            private: private::Pane::default(),
             confirm_logout: false,
         }
     }
@@ -161,6 +165,7 @@ impl App {
         self.pending = Some(match &action {
             Action::Code { .. } => Pending::Code,
             Action::Lookup(_) => Pending::Lookup,
+            Action::SecretSend { peer, text } => Pending::SecretSend(*peer, text.clone()),
             Action::Send { peer, text } => Pending::Send(*peer, text.clone()),
             Action::Poll => Pending::Poll,
             Action::Lock => Pending::Lock,
@@ -204,6 +209,7 @@ impl App {
         if reset {
             self.form = auth::Form::default();
             self.inbox = chat::Inbox::default();
+            self.private = private::Pane::default();
             self.confirm_logout = false;
             // Undo history is keyed by widget, so dropping our draft buffers alone
             // would let the next account undo into a previous conversation.
@@ -218,8 +224,12 @@ impl App {
         }
         if view.screen == Screen::Chat {
             if reset || !Arc::ptr_eq(&view.messages, &self.view.messages) {
-                self.inbox.index(&view.messages);
+                self.inbox.history.index(&view.messages);
             }
+            if reset || !Arc::ptr_eq(&view.secret.messages, &self.view.secret.messages) {
+                self.private.history.index(&view.secret.messages);
+            }
+            self.private.receive(ctx, &view, pending.as_ref());
             self.inbox.update(ctx, &mut view, pending);
         } else if !reset {
             self.form.update(ctx, &view, pending);
@@ -270,6 +280,24 @@ impl App {
                 ui.centered_and_justified(|ui| ui.heading("Locking…"));
             });
             return;
+        }
+        // Hide cached content at the local deadline, even during a slow poll or a modal dialog.
+        if let Some(deadline) = self.view.expires_at_ms {
+            let remaining = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|now| Duration::from_millis(deadline.max(0) as u64).checked_sub(now))
+                .unwrap_or_default();
+            if remaining.is_zero() {
+                if self.pending.is_none() {
+                    self.submit(ctx, Action::Poll);
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| ui.heading("Session expired"));
+                });
+                return;
+            }
+            ctx.request_repaint_after(remaining.min(Duration::from_secs(30)));
         }
         if self.view.screen == Screen::Chat {
             self.chat(ctx);
