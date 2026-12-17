@@ -6,6 +6,7 @@ use self::device::Device;
 use crate::{
     model::{Action, Message, Peer, Screen, Secret, View},
     vault::Vault,
+    voice::{Call, Phase},
 };
 use elsewire_client::{Http, Transport, execute};
 use serde::{Deserialize, Serialize};
@@ -53,10 +54,24 @@ pub struct Engine {
     cooldown: Option<Instant>,
     expires: i64,
     view: View,
+    call: Option<Call>,
     voice: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Engine {
+    // A compact reply permits reuse of the entire previous chat frame, including
+    // transient fields like selected, queued, notices and call state. An empty
+    // server poll alone is insufficient. Unchanged histories share their Arcs.
+    pub fn dispatch(&mut self, action: Action) -> Option<View> {
+        let compact = matches!(
+            action,
+            Action::Poll { compact: true } | Action::VoiceStatus { compact: true }
+        ) && self.view.screen == Screen::Chat;
+        let previous = compact.then(|| self.view.clone());
+        let next = self.handle(action);
+        (previous.as_ref() != Some(&next)).then_some(next)
+    }
+
     /// Run on the same thread for the entire lifetime of the account.
     pub fn handle(&mut self, action: Action) -> View {
         self.view.error.clear();
@@ -69,25 +84,49 @@ impl Engine {
         if self.view.screen == Screen::Auth && self.view.can_discard {
             self.view.notice = format!("{RECOVER} Server {}", self.record.origin);
         }
+        if self.view.screen != Screen::Chat
+            || self
+                .call
+                .as_ref()
+                .is_some_and(|call| !self.view.secret.peers.contains(&call.peer))
+        {
+            self.call = None;
+        }
+        self.view.voice = self.call.as_mut().map(Call::status);
         self.view.clone()
+    }
+
+    fn active_call(&mut self, peer: u64) -> Result<&mut Call, String> {
+        self.call
+            .as_mut()
+            .filter(|call| call.peer == peer)
+            .ok_or_else(|| "Open voice for this verified device first.".into())
     }
 
     fn run(&mut self, action: Action) -> Result<(), String> {
         use Action::*;
-        if matches!(action, Lock) {
+        if matches!(action, Lock {} | Logout {} | Hangup {}) {
+            self.call = None;
+        }
+        if matches!(action, Lock {}) {
             self.cancel();
-            *self = Self::default();
+            self.reset();
             return Ok(());
         }
         let recovering = self.view.screen == Screen::Auth && self.view.can_discard;
-        if matches!(action, Logout) && (self.view.screen == Screen::Chat || recovering) {
+        if matches!(action, Logout {}) && (self.view.screen == Screen::Chat || recovering) {
             return self.logout();
         }
         if self.view.screen == Screen::Chat && expired(self.expires) {
             return self.expire();
         }
         match (&self.view.screen, action) {
-            (Screen::Locked, Unlock(passphrase)) => {
+            (
+                Screen::Locked,
+                Unlock {
+                    password: passphrase,
+                },
+            ) => {
                 let (mut vault, data) = Vault::open(&passphrase)?;
                 drop(passphrase);
                 self.restore(
@@ -135,7 +174,7 @@ impl Engine {
                 self.connect(&origin)?;
                 self.login(instance.trim(), email.trim(), password)
             }
-            (Screen::Totp, Totp(code)) => {
+            (Screen::Totp, Totp { code }) => {
                 let challenge = self.challenge.take().ok_or(BAD_REPLY)?;
                 self.view.screen = Screen::Auth;
                 let response = self.request(json!({
@@ -144,7 +183,7 @@ impl Engine {
                 self.accept(response, Some(challenge.device))?;
                 self.start_chat()
             }
-            (Screen::Chat, Lookup(username)) => {
+            (Screen::Chat, Lookup { username }) => {
                 self.check_delay()?;
                 let result = self.call(json!({"op":"lookup","username":username.trim()}))?;
                 let id = result["found"]["id"].as_u64().ok_or(BAD_REPLY)?;
@@ -154,12 +193,38 @@ impl Engine {
                 self.view.selected = Some(id);
                 Ok(())
             }
-            (Screen::Chat, Listen(listener)) if self.view.secret.peers.contains(&listener.peer) => {
-                self.voice =
-                    listener.start(&self.record.origin, &self.record.state, self.voice.take());
+            (Screen::Chat, Listen { peer, contact }) if self.view.secret.peers.contains(&peer) => {
+                // Never queue another thread and account snapshot behind a slow
+                // relay shutdown, or race it for this account's incoming packets.
+                if self.call.is_some() {
+                    return Err("Stop listening before opening another call.".into());
+                }
+                if self
+                    .voice
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+                {
+                    return Err("The previous call is still closing. Try again shortly.".into());
+                }
+                let (call, listener) = Call::new(peer, self.expires, contact);
+                self.voice = listener.start(&self.record.origin, &self.record.state);
+                if self.voice.is_none() {
+                    return Err("Could not start voice.".into());
+                }
+                self.call = Some(call);
                 Ok(())
             }
-            (Screen::Chat, InitCard) => {
+            (Screen::Chat, Dial { peer }) => self.active_call(peer)?.begin(Phase::Idle),
+            (Screen::Chat, Answer { peer }) => self.active_call(peer)?.begin(Phase::Ringing),
+            (Screen::Chat, Mute { peer, enabled }) => self.active_call(peer)?.set_muted(enabled),
+            (Screen::Chat, VoiceStatus { .. }) => {
+                if let Some(call) = &self.call {
+                    call.refresh();
+                }
+                Ok(())
+            }
+            (Screen::Chat, Hangup {}) => Ok(()),
+            (Screen::Chat, InitCard {}) => {
                 self.call(json!({"op":"secret_init"}))?;
                 Ok(())
             }
@@ -188,33 +253,32 @@ impl Engine {
                 self.view.notice = "Verified device paired.".into();
                 Ok(())
             }
-            (Screen::Chat, PreferSecret(enabled)) => {
+            (Screen::Chat, PreferSecret { enabled }) => {
                 self.call(json!({"op":"secret_preference","enabled":enabled}))?;
                 Ok(())
             }
             (Screen::Chat, SecretSend { peer, text }) => {
+                validate_text(&text)?;
                 let queued = self.call(json!({"op":"secret_queue","peer":peer,"text":text}))?;
                 self.view.queued = true;
                 self.check_delay()?;
                 self.call(json!({"op":"secret_retry","request_id":queued["request_id"]}))?;
                 Ok(())
             }
-            (Screen::Chat, SecretRetry(id)) => {
+            (Screen::Chat, SecretRetry { request_id: id }) => {
                 self.check_delay()?;
                 self.call(json!({"op":"secret_retry","request_id":id}))?;
                 Ok(())
             }
             (Screen::Chat, Send { peer, text }) => {
-                if text.trim().is_empty() || text.contains('\0') || text.len() > 4096 {
-                    return Err("Enter a nonblank message of up to 4096 UTF-8 bytes without NUL characters.".into());
-                }
+                validate_text(&text)?;
                 let queued = self.call(json!({"op":"queue","peer":peer,"text":text}))?;
                 self.view.queued = true;
                 self.check_delay()?;
                 self.call(json!({"op":"retry","request_id":queued["request_id"]}))?;
                 Ok(())
             }
-            (Screen::Chat, Retry(id)) => {
+            (Screen::Chat, Retry { request_id: id }) => {
                 // A lost acknowledgement may already be in the inbox.
                 if self.poll()? {
                     return Err("Still catching up. Retry once sync finishes.".into());
@@ -229,7 +293,7 @@ impl Engine {
                 }
                 Ok(())
             }
-            (Screen::Chat, Poll) => self.poll().map(|_| ()),
+            (Screen::Chat, Poll { .. }) => self.poll().map(|_| ()),
             _ => Err("That action is no longer available.".into()),
         }
     }
@@ -457,9 +521,11 @@ impl Engine {
     fn project(&mut self, response: &mut Value) -> Result<(), String> {
         let me = &response["me"];
         let own = me["id"].as_u64().ok_or(BAD_REPLY)?;
+        self.view.own_id = Some(own);
+        self.view.username = me["username"].as_str().ok_or(BAD_REPLY)?.into();
         self.view.me = format!(
             "@{} · {} · {}",
-            me["username"].as_str().ok_or(BAD_REPLY)?,
+            self.view.username,
             me["instance"].as_str().ok_or(BAD_REPLY)?,
             self.record.origin
         );
@@ -503,6 +569,7 @@ impl Engine {
                     outgoing,
                     text,
                     request_id: take_string(&mut m["request_id"])?,
+                    accepted_at_ms: m["accepted_at_ms"].as_i64().filter(|time| *time > 0),
                     status: take_string(&mut m["status"])?,
                 })
             })
@@ -525,9 +592,18 @@ impl Engine {
         Ok(())
     }
 
+    fn reset(&mut self) {
+        // Dropping Call shuts the audio gate immediately. Keep the join handle
+        // across unlocks until the listener's final network request returns.
+        *self = Self {
+            voice: self.voice.take(),
+            ..Self::default()
+        };
+    }
+
     fn lock_error<T>(&mut self, message: &str) -> Result<T, String> {
         let queued = self.view.queued;
-        *self = Self::default();
+        self.reset();
         self.view.queued = queued;
         Err(message.into())
     }
@@ -538,6 +614,15 @@ pub(crate) fn expired(expires: i64) -> bool {
         || !SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .is_ok_and(|now| now.as_millis() < expires as u128)
+}
+
+fn validate_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() || text.contains('\0') || text.len() > 4096 {
+        return Err(
+            "Enter a nonblank message of up to 4096 UTF-8 bytes without NUL characters.".into(),
+        );
+    }
+    Ok(())
 }
 
 fn take_string(value: &mut Value) -> Result<String, String> {

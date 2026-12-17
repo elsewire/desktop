@@ -1,0 +1,97 @@
+name: Desktop
+
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: desktop
+          persist-credentials: false
+      - name: Fetch the matching client and protocol
+        shell: pwsh
+        run: |
+          $pins = @{
+            "libelsewire" = "450a8fa71e4646e934386d39cbc9061dbfd1d9bc"
+            "protocol" = "ebd07eb8606ab9606f0496d17c733fe61be84ce3"
+          }
+          foreach ($repo in $pins.Keys) {
+            git clone --quiet --depth 1 --branch v0.7.0 "https://github.com/elsewire/$repo.git" $repo
+            if ($LASTEXITCODE -ne 0 -or (git -C $repo rev-parse HEAD) -ne $pins[$repo]) {
+              throw "Unexpected revision for $repo"
+            }
+          }
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev protobuf-compiler qt6-base-dev
+      - name: Install Windows build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install aqtinstall==3.3.0
+          python -m aqt install-qt windows desktop 6.10.2 win64_msvc2022_64 -O Qt
+          "$PWD\Qt\6.10.2\msvc2022_64\bin" >> $env:GITHUB_PATH
+          "CMAKE_PREFIX_PATH=$PWD\Qt\6.10.2\msvc2022_64" >> $env:GITHUB_ENV
+          Invoke-WebRequest https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-win64.zip -OutFile protoc.zip
+          if ((Get-FileHash protoc.zip).Hash -ne "71852a30cf62975358edfcbbff93086e8857a079c8e4d6904881aa968d65c7f9") {
+            throw "Unexpected protoc archive"
+          }
+          Expand-Archive protoc.zip -DestinationPath protoc
+          "$PWD\protoc\bin" >> $env:GITHUB_PATH
+      - name: Test and build the worker
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --locked --release
+          cargo +1.100.1 build --locked --release
+      - name: Apply both patches to the verified upstream archive
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B -m unittest test_packaging
+          python prepare.py ../tdesktop
+          python packaging/check_source.py ../tdesktop
+      - name: Test offline networking
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S packaging -B offline
+          cmake --build offline --config Release
+          ctest --test-dir offline -C Release --output-on-failure
+      - name: Test native forms and process transport
+        working-directory: desktop
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          CI: "true"
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S native/tests -B harness
+          cmake --build harness --config Release
+          $bin = if ($IsWindows) { "harness/Release" } else { "harness" }
+          $suffix = if ($IsWindows) { ".exe" } else { "" }
+          & "./$bin/native-test$suffix" --expect-failure
+          if ($LASTEXITCODE -ne 0) { throw "Missing worker was not handled" }
+          Copy-Item "target/release/elsewire-worker$suffix" $bin
+          & "./$bin/native-test$suffix"
+          if ($LASTEXITCODE -ne 0) { throw "Native worker test failed" }

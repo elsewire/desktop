@@ -1,0 +1,1460 @@
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -3,6 +3,10 @@
+ #
+ # For license and copyright information please follow this link:
+ # https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++
++if (NOT DESKTOP_APP_DISABLE_AUTOUPDATE OR NOT DESKTOP_APP_DISABLE_CRASH_REPORTS)
++    message(FATAL_ERROR "Elsewire requires disabled upstream updates and crash reports")
++endif()
+ 
+ add_executable(Telegram WIN32 MACOSX_BUNDLE)
+ init_non_host_target(Telegram)
+@@ -24,6 +28,14 @@
+ 
+ get_filename_component(src_loc SourceFiles REALPATH)
+ get_filename_component(res_loc Resources REALPATH)
++
++file(GLOB elsewire_sources CONFIGURE_DEPENDS
++    "${src_loc}/elsewire/*.cpp"
++    "${src_loc}/elsewire/*.h")
++if (NOT EXISTS "${src_loc}/elsewire/bridge.cpp" OR NOT EXISTS "${src_loc}/offline_network.h")
++    message(FATAL_ERROR "Missing Elsewire sources. Use prepare.py.")
++endif()
++target_sources(Telegram PRIVATE ${elsewire_sources})
+ 
+ include(cmake/telegram_options.cmake)
+ if (APPLE
+@@ -3180,7 +3192,7 @@
+         set(bundle_identifier "com.tdesktop.Telegram")
+     endif()
+     set(bundle_entitlements "Telegram.entitlements")
+-    set(output_name "Telegram")
++    set(output_name "Elsewire")
+ endif()
+ 
+ if (CMAKE_GENERATOR STREQUAL Xcode)
+@@ -3230,7 +3242,7 @@
+ PRIVATE
+     TDESKTOP_API_ID=${TDESKTOP_API_ID}
+     TDESKTOP_API_HASH=${TDESKTOP_API_HASH}
+-    G_LOG_DOMAIN="Telegram"
++    G_LOG_DOMAIN="Elsewire"
+ )
+ 
+ get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+@@ -3463,28 +3475,5 @@
+ 
+ if (LINUX AND DESKTOP_APP_USE_PACKAGED)
+     include(GNUInstallDirs)
+-    configure_file("../lib/xdg/org.telegram.desktop.service" "${CMAKE_CURRENT_BINARY_DIR}/org.telegram.desktop.service" @ONLY)
+-    configure_file("../lib/xdg/org.telegram.desktop.metainfo.xml" "${CMAKE_CURRENT_BINARY_DIR}/org.telegram.desktop.metainfo.xml" @ONLY)
+-    generate_appstream_changelog(Telegram "${CMAKE_SOURCE_DIR}/changelog.txt" "${CMAKE_CURRENT_BINARY_DIR}/org.telegram.desktop.metainfo.xml")
+-    install(TARGETS Telegram RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" BUNDLE DESTINATION "${CMAKE_INSTALL_BINDIR}")
+-    install(FILES "Resources/art/icon16.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon16@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon32.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon32@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon48.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/48x48/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon48@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/48x48@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon64.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/64x64/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon64@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/64x64@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon128.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/128x128/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon128@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/128x128@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon256.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon256@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon512.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/art/icon512@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/512x512@2/apps" RENAME "org.telegram.desktop.png")
+-    install(FILES "Resources/icons/tray_monochrome.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "org.telegram.desktop-symbolic.svg")
+-    install(FILES "Resources/icons/tray_monochrome_attention.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "org.telegram.desktop-attention-symbolic.svg")
+-    install(FILES "Resources/icons/tray_monochrome_mute.svg" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/symbolic/apps" RENAME "org.telegram.desktop-mute-symbolic.svg")
+-    install(FILES "../lib/xdg/org.telegram.desktop.desktop" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/applications")
+-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.telegram.desktop.service" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/dbus-1/services")
+-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.telegram.desktop.metainfo.xml" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/metainfo")
++    install(TARGETS Telegram RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+ endif()
+--- a/Telegram/Resources/langs/lang.strings
++++ b/Telegram/Resources/langs/lang.strings
+@@ -28,10 +28,10 @@
+ 
+ "lng_disable_notifications_from_tray" = "Disable notifications";
+ "lng_enable_notifications_from_tray" = "Enable notifications";
+-"lng_open_from_tray" = "Open Telegram";
++"lng_open_from_tray" = "Open Elsewire";
+ "lng_minimize_to_tray" = "Minimize to Tray";
+-"lng_quit_from_tray" = "Quit Telegram";
+-"lng_tray_icon_text" = "Telegram is still running here,\nyou can change this in Settings.\nIf it disappears from the tray,\nyou can drag it back from the hidden icons.";
++"lng_quit_from_tray" = "Quit Elsewire";
++"lng_tray_icon_text" = "Elsewire is still running in the system tray.";
+ 
+ // For lng_month_year or plain month name.
+ "lng_month1" = "January";
+@@ -408,7 +408,7 @@
+ "lng_edit_caption_attach" = "Sorry, you can't attach new media while editing a message.";
+ "lng_edit_caption_voice" = "Sorry, you can't edit messages when you have an unsent voice message.";
+ 
+-"lng_intro_about" = "Welcome to the official Telegram Desktop app.\nIt's fast and secure.";
++"lng_intro_about" = "Welcome to Elsewire by Zero HQ.";
+ "lng_start_msgs" = "Start Messaging";
+ 
+ "lng_intro_next" = "Next";
+--- a/Telegram/Resources/winrc/Telegram.rc
++++ b/Telegram/Resources/winrc/Telegram.rc
+@@ -44,8 +44,8 @@
+ //
+ 
+ VS_VERSION_INFO VERSIONINFO
+- FILEVERSION 7,5,3,0
+- PRODUCTVERSION 7,5,3,0
++ FILEVERSION 0,8,0,0
++ PRODUCTVERSION 0,8,0,0
+  FILEFLAGSMASK 0x3fL
+ #ifdef _DEBUG
+  FILEFLAGS 0x1L
+@@ -60,12 +60,12 @@
+     BEGIN
+         BLOCK "040904b0"
+         BEGIN
+-            VALUE "CompanyName", "Telegram FZ-LLC"
+-            VALUE "FileDescription", "Telegram Desktop"
+-            VALUE "FileVersion", "7.5.3.0"
+-            VALUE "LegalCopyright", "Copyright (C) 2014-2026"
+-            VALUE "ProductName", "Telegram Desktop"
+-            VALUE "ProductVersion", "7.5.3.0"
++            VALUE "CompanyName", "Elsewire contributors"
++            VALUE "FileDescription", "Elsewire"
++            VALUE "FileVersion", "0.8.0.0"
++            VALUE "LegalCopyright", "Copyright (C) 2014-2026 The Telegram Desktop Authors and Elsewire contributors"
++            VALUE "ProductName", "Elsewire"
++            VALUE "ProductVersion", "0.8.0.0"
+         END
+     END
+     BLOCK "VarFileInfo"
+--- a/Telegram/SourceFiles/boxes/about_box.cpp
++++ b/Telegram/SourceFiles/boxes/about_box.cpp
+@@ -37,36 +37,21 @@
+ namespace {
+ 
+ rpl::producer<TextWithEntities> Text1() {
+-	return tr::lng_about_text1(
+-		lt_api_link,
+-		tr::lng_about_text1_api(tr::url(u"https://core.telegram.org/api"_q)),
+-		tr::marked);
++	return rpl::single(TextWithEntities{ u"Elsewire by Zero HQ. This independent client uses your Elsewire server."_q });
+ }
+ 
+ rpl::producer<TextWithEntities> Text2() {
+-	return tr::lng_about_text2(
+-		lt_gpl_link,
+-		rpl::single(tr::link(
+-			"GNU GPL",
+-			"https://github.com/telegramdesktop/tdesktop/blob/master/LICENSE")),
+-		lt_github_link,
+-		rpl::single(tr::link(
+-			"GitHub",
+-			"https://github.com/telegramdesktop/tdesktop")),
+-		tr::marked);
++	return rpl::single(TextWithEntities{ u"Based on Telegram Desktop 7.5.3. Copyright 2014-2026 The Telegram Desktop Authors."_q });
+ }
+ 
+ rpl::producer<TextWithEntities> Text3() {
+-	return tr::lng_about_text3(
+-		lt_faq_link,
+-		tr::lng_about_text3_faq(tr::url(telegramFaqLink())),
+-		tr::marked);
++	return rpl::single(TextWithEntities{ u"GNU GPL version 3 or later. Provided without warranty. See LICENSE and NOTICE.md alongside the application."_q });
+ }
+ 
+ } // namespace
+ 
+ void AboutBox(not_null<Ui::GenericBox*> box) {
+-	box->setTitle(u"Telegram Desktop"_q);
++	box->setTitle(u"Elsewire"_q);
+ 
+ 	auto layout = box->verticalLayout();
+ 
+@@ -83,37 +68,7 @@
+ 			-st::lineWidth * 3,
+ 			st::boxRowPadding.right(),
+ 			st::boxRowPadding.bottom()));
+-	version->setClickedCallback([=] {
+-		if (cRealAlphaVersion()) {
+-			auto url = u"https://tdesktop.com/"_q;
+-			if (Platform::IsWindows32Bit()) {
+-				url += u"win/%1.zip"_q;
+-			} else if (Platform::IsWindows64Bit()) {
+-				url += u"win64/%1.zip"_q;
+-			} else if (Platform::IsWindowsARM64()) {
+-				url += u"winarm/%1.zip"_q;
+-			} else if (Platform::IsMac()) {
+-				url += u"mac/%1.zip"_q;
+-			} else if (Platform::IsLinux()) {
+-				url += u"linux/%1.tar.xz"_q;
+-			} else {
+-				Unexpected("Platform value.");
+-			}
+-			url = url.arg(u"talpha%1_%2"_q
+-				.arg(cRealAlphaVersion())
+-				.arg(Core::countAlphaVersionSignature(cRealAlphaVersion())));
+-
+-			QGuiApplication::clipboard()->setText(url);
+-
+-			box->getDelegate()->show(
+-				Ui::MakeInformBox(
+-					"The link to the current private alpha "
+-					"version of Telegram Desktop was copied "
+-					"to the clipboard."));
+-		} else {
+-			File::OpenUrl(Core::App().changelogLink());
+-		}
+-	});
++	version->setEnabled(false);
+ 
+ 	Ui::AddSkip(layout, st::aboutTopSkip);
+ 
+--- a/Telegram/SourceFiles/config.h
++++ b/Telegram/SourceFiles/config.h
+@@ -34,7 +34,7 @@
+ 
+ inline const char *cGUIDStr() {
+ #ifndef OS_MAC_STORE
+-	static const char *gGuidStr = "{87A94AB0-E370-4cde-98D3-ACC110C5967D}";
++	static const char *gGuidStr = "{DC157C53-E932-434C-8BAA-1BE26DD615FE}";
+ #else // OS_MAC_STORE
+ 	static const char *gGuidStr = "{E51FB841-8C0B-4EF9-9E9E-5A0078567627}";
+ #endif // OS_MAC_STORE
+--- a/Telegram/SourceFiles/core/application.cpp
++++ b/Telegram/SourceFiles/core/application.cpp
+@@ -359,9 +359,7 @@
+ 	startEmojiImageLoader();
+ 	startSystemDarkModeViewer();
+ 	Media::Player::start(_audio.get());
+-	Media::Encode::ClearStaleTempFiles();
+-	Storage::ClearStaleArchiveFiles();
+-	Webview::ClearStaleTemporaryStorage();
++	// Never sweep stale files belonging to a Telegram installation.
+ 
+ 	if (MediaControlsManager::Supported()) {
+ 		_mediaControlsManager = std::make_unique<MediaControlsManager>();
+@@ -1368,22 +1366,7 @@
+ }
+ 
+ bool Application::openLocalUrl(const QString &url, QVariant context) {
+-	const auto urlTrimmed = url.trimmed();
+-	const auto protocol = u"tg://"_q;
+-	if (urlTrimmed.startsWith(protocol, Qt::CaseInsensitive)
+-		&& !passcodeLocked()) {
+-		const auto command = urlTrimmed.mid(protocol.size());
+-		const auto my = context.value<ClickHandlerContext>();
+-		const auto controller = my.sessionWindow.get()
+-			? my.sessionWindow.get()
+-			: _lastActivePrimaryWindow
+-			? _lastActivePrimaryWindow->sessionController()
+-			: nullptr;
+-		if (TryRouterForLocalUrl(controller, command, context)) {
+-			return true;
+-		}
+-	}
+-	return openCustomUrl("tg://", LocalUrlHandlers(), url, context);
++	return false;
+ }
+ 
+ bool Application::openInternalUrl(const QString &url, QVariant context) {
+@@ -2237,42 +2220,7 @@
+ }
+ 
+ void Application::RegisterUrlScheme() {
+-	const auto arguments = Launcher::Instance().customWorkingDir()
+-		? u"-workdir \"%1\""_q.arg(cWorkingDir())
+-		: QString();
+-
+-	base::Platform::RegisterUrlScheme(base::Platform::UrlSchemeDescriptor{
+-		.executable = Platform::ExecutablePathForShortcuts(),
+-		.arguments = arguments,
+-		.protocol = u"tg"_q,
+-		.protocolName = u"Telegram Link"_q,
+-		.shortAppName = u"tdesktop"_q,
+-		.longAppName = QCoreApplication::applicationName(),
+-		.displayAppName = AppName.utf16(),
+-		.displayAppDescription = AppName.utf16(),
+-	});
+-
+-	base::Platform::RegisterUrlScheme(base::Platform::UrlSchemeDescriptor{
+-		.executable = Platform::ExecutablePathForShortcuts(),
+-		.arguments = arguments,
+-		.protocol = u"tonsite"_q,
+-		.protocolName = u"TonSite Link"_q,
+-		.shortAppName = u"tdesktop"_q,
+-		.longAppName = QCoreApplication::applicationName(),
+-		.displayAppName = AppName.utf16(),
+-		.displayAppDescription = AppName.utf16(),
+-	});
+-
+-	base::Platform::RegisterUrlScheme(base::Platform::UrlSchemeDescriptor{
+-		.executable = Platform::ExecutablePathForShortcuts(),
+-		.arguments = arguments,
+-		.protocol = u"ton"_q,
+-		.protocolName = u"Ton Link"_q,
+-		.shortAppName = u"tdesktop"_q,
+-		.longAppName = QCoreApplication::applicationName(),
+-		.displayAppName = AppName.utf16(),
+-		.displayAppDescription = AppName.utf16(),
+-	});
++	// Elsewire has no Telegram or TON protocol handlers.
+ }
+ 
+ bool IsAppLaunched() {
+--- a/Telegram/SourceFiles/core/crash_report_window.cpp
++++ b/Telegram/SourceFiles/core/crash_report_window.cpp
+@@ -484,13 +484,10 @@
+ 	});
+ 	_saveReport.setText(u"SAVE TO FILE"_q);
+ 	connect(&_saveReport, &QPushButton::clicked, [=] { saveReport(); });
+-	_getApp.setText(u"GET THE LATEST OFFICIAL VERSION OF TELEGRAM DESKTOP"_q);
+-	connect(&_getApp, &QPushButton::clicked, [=] {
+-		QDesktopServices::openUrl(u"https://desktop.telegram.org"_q);
+-	});
+-
+-	_send.setText(u"SEND CRASH REPORT"_q);
+-	connect(&_send, &QPushButton::clicked, [=] { sendReport(); });
++	_getApp.setText(u"Elsewire"_q);
++	_getApp.setEnabled(false);
++	_send.setText(u"CRASH REPORTING DISABLED"_q);
++	_send.setEnabled(false);
+ 
+ 	_sendSkip.setText(u"SKIP"_q);
+ 	connect(&_sendSkip, &QPushButton::clicked, [=] { processContinue(); });
+--- a/Telegram/SourceFiles/core/crash_report_window.h
++++ b/Telegram/SourceFiles/core/crash_report_window.h
+@@ -14,7 +14,7 @@
+ #include <QtWidgets/QCheckBox>
+ #include <QtNetwork/QNetworkReply>
+ #include <QtNetwork/QHttpMultiPart>
+-#include <QtNetwork/QNetworkAccessManager>
++#include "offline_network.h"
+ 
+ namespace MTP {
+ struct ProxyData;
+@@ -158,7 +158,7 @@
+ 
+ 	PreLaunchLabel _updating;
+ 
+-	QNetworkAccessManager _sendManager;
++	ElsewireOfflineManager _sendManager;
+ 	QNetworkReply *_checkReply = nullptr;
+ 	QNetworkReply *_sendReply = nullptr;
+ 
+--- a/Telegram/SourceFiles/core/current_geo_location.cpp
++++ b/Telegram/SourceFiles/core/current_geo_location.cpp
+@@ -14,7 +14,7 @@
+ #include "platform/platform_current_geo_location.h"
+ #include "ui/ui_utility.h"
+ 
+-#include <QtNetwork/QNetworkAccessManager>
++#include "offline_network.h"
+ #include <QtNetwork/QNetworkReply>
+ #include <QtCore/QCoreApplication>
+ #include <QtCore/QPointer>
+@@ -90,7 +90,7 @@
+ 		, destroyer([=] { if (sent.empty()) delete this; }) {
+ 		}
+ 
+-		QNetworkAccessManager manager;
++		ElsewireOfflineManager manager;
+ 		std::vector<QPointer<QNetworkReply>> sent;
+ 		base::Timer destroyer;
+ 	};
+@@ -212,13 +212,8 @@
+ }
+ 
+ void ResolveCurrentGeoLocation(Fn<void(GeoLocation)> callback) {
+-	using namespace Platform;
+-	return ResolveCurrentExactLocation([done = std::move(callback)](
+-			GeoLocation result) {
+-		done(result.accuracy != GeoLocationAccuracy::Failed
+-			? result
+-			: ResolveCurrentCountryLocation());
+-	});
++	// Geoclue and Windows location services can resolve coordinates online.
++	callback({});
+ }
+ 
+ void ResolveLocationAddress(
+--- a/Telegram/SourceFiles/core/file_utilities.cpp
++++ b/Telegram/SourceFiles/core/file_utilities.cpp
+@@ -182,17 +182,11 @@
+ }
+ 
+ void OpenUrlWithOwnAutoLogin(const QString &url) {
+-	crl::on_main([=] {
+-		Ui::PreventDelayedActivation();
+-		Platform::File::UnsafeOpenUrl(url);
+-	});
++	ShowUnsupportedUrl();
+ }
+ 
+ void OpenEmailLink(const QString &email) {
+-	crl::on_main([=] {
+-		Ui::PreventDelayedActivation();
+-		Platform::File::UnsafeOpenEmailLink(email);
+-	});
++	ShowUnsupportedUrl();
+ }
+ 
+ void OpenWith(const QString &filepath, Fn<void()> fallback) {
+--- a/Telegram/SourceFiles/core/launcher.cpp
++++ b/Telegram/SourceFiles/core/launcher.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <QtCore/QLoggingCategory>
+ #include <QtCore/QStandardPaths>
++#include <QtCore/QTemporaryDir>
+ #include <QtCore/QLibraryInfo>
+ 
+ extern "C" {
+@@ -323,7 +324,7 @@
+ Launcher::Launcher(int argc, char *argv[])
+ : _argc(argc)
+ , _argv(argv)
+-, _arguments(readArguments(_argc, _argv))
++, _arguments(readArguments(_argc, _argv).mid(0, 1))
+ , _baseIntegration(new BaseIntegration(_argc, _argv))
+ , _initialWorkingDir(QDir::currentPath() + '/') {
+ 	crl::toggle_fp_exceptions(true);
+@@ -340,7 +341,7 @@
+ 	prepareSettings();
+ 	initQtMessageLogging();
+ 
+-	QApplication::setApplicationName(u"TelegramDesktop"_q);
++	QApplication::setApplicationName(u"Elsewire"_q);
+ 
+ #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+ 	// fallback session management is useless for tdesktop since it doesn't have
+@@ -394,6 +395,12 @@
+ 	}
+ 
+ 	// Must be started before Platform is started.
++	// Never import or reopen a Telegram account, even in a portable install.
++	QTemporaryDir storage(QDir::tempPath() + u"/elsewire-ui-XXXXXX"_q);
++	if (!storage.isValid()) {
++		return 1;
++	}
++	cForceWorkingDir(storage.path() + '/');
+ 	Logs::start();
+ 	base::options::init(cWorkingDir() + "tdata/experimental_options.json");
+ 
+@@ -425,20 +432,11 @@
+ 
+ 	DEBUG_LOG(("Telegram finished, result: %1").arg(result));
+ 
+-	if (!UpdaterDisabled() && cRestartingUpdate()) {
+-		DEBUG_LOG(("Sandbox Info: executing updater to install update."));
+-		if (!launchUpdater(UpdaterLaunch::PerformUpdate)) {
+-			base::Platform::DeleteDirectory(cWorkingDir() + u"tupdates/temp"_q);
+-		}
+-	} else if (cRestarting()) {
+-		DEBUG_LOG(("Sandbox Info: executing Telegram because of restart."));
+-		launchUpdater(UpdaterLaunch::JustRelaunch);
+-	}
+-
+ 	CrashReports::Finish();
+ 	ThirdParty::finish();
+ 	Platform::finish();
+ 	Logs::finish();
++	QDir::setCurrent(_initialWorkingDir);
+ 
+ 	return result;
+ }
+--- a/Telegram/SourceFiles/core/sandbox.cpp
++++ b/Telegram/SourceFiles/core/sandbox.cpp
+@@ -6,6 +6,7 @@
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "core/sandbox.h"
++#include <QtCore/QStandardPaths>
+ 
+ #include "base/platform/base_platform_info.h"
+ #include "base/platform/base_platform_process.h"
+@@ -116,7 +117,10 @@
+ 
+ int Sandbox::start() {
+ 	{
+-		const auto d = QFile::encodeName(QDir(cWorkingDir()).absolutePath());
++		// The temporary UI directory changes on every launch. Identify the
++		// single writer by the stable Elsewire profile directory instead.
++		const auto d = QFile::encodeName(QStandardPaths::writableLocation(
++			QStandardPaths::AppLocalDataLocation));
+ 		char h[33] = { 0 };
+ 		hashMd5Hex(d.constData(), d.size(), h);
+ 		_localServerName = Platform::SingleInstanceLocalServerName(h);
+@@ -704,21 +708,8 @@
+ }
+ 
+ void Sandbox::refreshGlobalProxy() {
+-	const auto proxy = !Core::IsAppLaunched()
+-		? _sandboxProxy
+-		: Core::App().settings().proxy().isEnabled()
+-		? Core::App().settings().proxy().selected()
+-		: MTP::ProxyData();
+-	if (proxy.type == MTP::ProxyData::Type::Socks5
+-		|| proxy.type == MTP::ProxyData::Type::Http) {
+-		QNetworkProxy::setApplicationProxy(
+-			MTP::ToNetworkProxy(MTP::ToDirectIpProxy(proxy)));
+-	} else if (!Core::IsAppLaunched()
+-		|| Core::App().settings().proxy().isSystem()) {
+-		QNetworkProxyFactory::setUseSystemConfiguration(true);
+-	} else {
+-		QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
+-	}
++	QNetworkProxyFactory::setUseSystemConfiguration(false);
++	QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
+ }
+ 
+ void Sandbox::checkForEmptyLoopNestingLevel() {
+--- a/Telegram/SourceFiles/core/update_checker.cpp
++++ b/Telegram/SourceFiles/core/update_checker.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "offline_network.h"
+ #include "core/update_checker.h"
+ 
+ #include "platform/platform_specific.h"
+@@ -185,7 +186,7 @@
+ 		bool isAvailableAlpha,
+ 		QString url) const;
+ 
+-	std::unique_ptr<QNetworkAccessManager> _manager;
++	std::unique_ptr<ElsewireOfflineManager> _manager;
+ 	QNetworkReply *_reply = nullptr;
+ 
+ };
+@@ -226,7 +227,7 @@
+ 
+ 	not_null<HttpLoader*> _parent;
+ 	QString _url;
+-	QNetworkAccessManager _manager;
++	ElsewireOfflineManager _manager;
+ 	std::unique_ptr<QNetworkReply> _reply;
+ 
+ };
+@@ -765,7 +766,7 @@
+ 	auto request = QNetworkRequest(url);
+ 	// Qt's HTTP/2 backend does not apply the read-buffer limit.
+ 	request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+-	_manager = std::make_unique<QNetworkAccessManager>();
++	_manager = std::make_unique<ElsewireOfflineManager>();
+ 	_reply = _manager->get(request);
+ 	_reply->setReadBufferSize(kMaxResponseSize);
+ 	_reply->connect(_reply, &QNetworkReply::readyRead, [=, queued = false]() mutable {
+--- a/Telegram/SourceFiles/core/version.h
++++ b/Telegram/SourceFiles/core/version.h
+@@ -18,11 +18,11 @@
+ #endif // TDESKTOP_ALLOW_CLOSED_ALPHA
+ 
+ // used in Updater.cpp and Setup.iss for Windows
+-constexpr auto AppId = "{53F49750-6209-4FBF-9CA8-7A333C87D1ED}"_cs;
+-constexpr auto AppNameOld = "Telegram Win (Unofficial)"_cs;
+-constexpr auto AppName = "Telegram Desktop"_cs;
+-constexpr auto AppFile = "Telegram"_cs;
++constexpr auto AppId = "{12B2727C-E14E-4BCB-AC6D-66D4AE8E912E}"_cs;
++constexpr auto AppNameOld = "Elsewire Desktop"_cs;
++constexpr auto AppName = "Elsewire"_cs;
++constexpr auto AppFile = "Elsewire"_cs;
+ constexpr auto AppVersion = 7005003;
+-constexpr auto AppVersionStr = "7.5.3";
++constexpr auto AppVersionStr = "0.8.0";
+ constexpr auto AppBetaVersion = false;
+ constexpr auto AppAlphaVersion = TDESKTOP_ALPHA_VERSION;
+--- a/Telegram/SourceFiles/core/websocket_client.cpp
++++ b/Telegram/SourceFiles/core/websocket_client.cpp
+@@ -54,15 +54,7 @@
+ 		int port,
+ 		const QString &requestTarget,
+ 		const QString &subprotocol) {
+-	if (_state != State::Idle) {
+-		return;
+-	}
+-	_host = host;
+-	_port = port;
+-	_target = requestTarget;
+-	_subprotocol = subprotocol;
+-	_state = State::Connecting;
+-	_socket.connectToHostEncrypted(host, quint16(port));
++	fail();
+ }
+ 
+ void WebSocketClient::onSslConnected() {
+--- a/Telegram/SourceFiles/lang/translate_url_provider.cpp
++++ b/Telegram/SourceFiles/lang/translate_url_provider.cpp
+@@ -15,7 +15,7 @@
+ #include <QtCore/QJsonObject>
+ #include <QtCore/QJsonParseError>
+ #include <QtCore/QUrl>
+-#include <QtNetwork/QNetworkAccessManager>
++#include "offline_network.h"
+ #include <QtNetwork/QNetworkReply>
+ #include <QtNetwork/QNetworkRequest>
+ 
+@@ -231,7 +231,7 @@
+ 
+ private:
+ 	const QString _urlTemplate;
+-	QNetworkAccessManager _network;
++	ElsewireOfflineManager _network;
+ 
+ };
+ 
+--- a/Telegram/SourceFiles/logs.cpp
++++ b/Telegram/SourceFiles/logs.cpp
+@@ -391,26 +391,8 @@
+ 	Assert(LogsData == nullptr);
+ 
+ 	auto &launcher = Core::Launcher::Instance();
+-	if (!launcher.checkPortableVersionFolder()) {
+-		return;
+-	}
+-
++	Assert(!cWorkingDir().isEmpty());
+ 	LogsData = new LogsDataFields();
+-	if (cWorkingDir().isEmpty()) {
+-#if (!defined Q_OS_WIN && !defined _DEBUG) || defined Q_OS_WINRT || defined OS_WIN_STORE || defined OS_MAC_STORE
+-		cForceWorkingDir(psAppDataPath());
+-#else // (!Q_OS_WIN && !_DEBUG) || Q_OS_WINRT || OS_WIN_STORE || OS_MAC_STORE
+-		cForceWorkingDir(cExeDir());
+-		if (!LogsData->openMain()) {
+-			cForceWorkingDir(psAppDataPath());
+-		}
+-#endif // (!Q_OS_WIN && !_DEBUG) || Q_OS_WINRT || OS_WIN_STORE || OS_MAC_STORE
+-	}
+-
+-	if (launcher.validateCustomWorkingDir()) {
+-		delete LogsData;
+-		LogsData = new LogsDataFields();
+-	}
+ 
+ // WinRT build requires the working dir to stay the same for plugin loading.
+ #ifndef Q_OS_WINRT
+@@ -448,14 +430,6 @@
+ 			).arg(_logsFilePath(LogDataMain, u"_startXX"_q)));
+ 		return;
+ 	}
+-
+-#ifdef Q_OS_WIN
+-	if (cWorkingDir() == psAppDataPath()) { // fix old "Telegram Win (Unofficial)" version
+-		MoveOldDataFiles(psAppDataPathOld());
+-	}
+-#elif !defined Q_OS_MACOS && !defined _DEBUG // fix first version
+-	MoveOldDataFiles(launcher.initialWorkingDir());
+-#endif
+ 
+ 	if (LogsInMemory) {
+ 		Assert(LogsInMemory != DeletedLogsInMemory);
+--- a/Telegram/SourceFiles/mtproto/connection_http.h
++++ b/Telegram/SourceFiles/mtproto/connection_http.h
+@@ -9,7 +9,7 @@
+ 
+ #include "mtproto/connection_abstract.h"
+ 
+-#include <QtNetwork/QNetworkAccessManager>
++#include "offline_network.h"
+ #include <QtNetwork/QNetworkReply>
+ 
+ namespace MTP {
+@@ -55,7 +55,7 @@
+ 	Status _status = Status::Waiting;
+ 	MTPint128 _checkNonce;
+ 
+-	QNetworkAccessManager _manager;
++	ElsewireOfflineManager _manager;
+ 	QString _address;
+ 
+ 	QSet<QNetworkReply*> _requests;
+--- a/Telegram/SourceFiles/mtproto/details/mtproto_domain_resolver.h
++++ b/Telegram/SourceFiles/mtproto/details/mtproto_domain_resolver.h
+@@ -7,6 +7,7 @@
+ */
+ #pragma once
+ 
++#include "offline_network.h"
+ #include "base/weak_ptr.h"
+ 
+ #include <QtCore/QPointer>
+@@ -95,7 +96,7 @@
+ 		const QStringList &ips,
+ 		crl::time expireAt)> _callback;
+ 
+-	QNetworkAccessManager _manager;
++	ElsewireOfflineManager _manager;
+ 	std::map<AttemptKey, Attempts> _attempts;
+ 	std::map<AttemptKey, std::vector<ServiceWebRequest>> _requests;
+ 	std::map<AttemptKey, CacheEntry> _cache;
+--- a/Telegram/SourceFiles/mtproto/details/mtproto_tcp_socket.cpp
++++ b/Telegram/SourceFiles/mtproto/details/mtproto_tcp_socket.cpp
+@@ -42,7 +42,7 @@
+ }
+ 
+ void TcpSocket::connectToHost(const QString &address, int port) {
+-	_socket.connectToHost(address, port);
++	// Disabled, including direct proxy checks.
+ }
+ 
+ bool TcpSocket::isGoodStartNonce(bytes::const_span nonce) {
+--- a/Telegram/SourceFiles/mtproto/details/mtproto_tls_socket.cpp
++++ b/Telegram/SourceFiles/mtproto/details/mtproto_tls_socket.cpp
+@@ -841,10 +841,7 @@
+ }
+ 
+ void TlsSocket::connectToHost(const QString &address, int port) {
+-	Expects(_state == State::NotConnected);
+-
+-	_state = State::Connecting;
+-	_socket.connectToHost(address, port);
++	// Disabled, including direct proxy checks.
+ }
+ 
+ bool TlsSocket::isGoodStartNonce(bytes::const_span nonce) {
+--- a/Telegram/SourceFiles/mtproto/details/mtproto_web_proxy_socket.cpp
++++ b/Telegram/SourceFiles/mtproto/details/mtproto_web_proxy_socket.cpp
+@@ -29,22 +29,7 @@
+ }
+ 
+ void WebProxySocket::connectToHost(const QString &, int) {
+-	Expects(_state == State::NotConnected);
+-
+-	_state = State::Connecting;
+-	if (_transport) {
+-		_transport->registerStream(_streamId, {
+-			.context = this,
+-			.connected = [=] { transportConnected(); },
+-			.data = [=](QByteArray data) {
+-				transportData(std::move(data));
+-			},
+-			.disconnected = [=] { transportDisconnected(); },
+-			.failed = [=] { transportFailed(); },
+-		});
+-	} else {
+-		transportFailed();
+-	}
++	// Disabled, including direct proxy checks.
+ }
+ 
+ bool WebProxySocket::isGoodStartNonce(bytes::const_span nonce) {
+--- a/Telegram/SourceFiles/mtproto/mtp_instance.cpp
++++ b/Telegram/SourceFiles/mtproto/mtp_instance.cpp
+@@ -6,6 +6,7 @@
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "mtproto/mtp_instance.h"
++#include "mtproto/facade.h"
+ 
+ #include "mtproto/details/mtproto_dcenter.h"
+ #include "mtproto/special_config_request.h"
+@@ -399,7 +400,6 @@
+ 	_checkDelayedTimer.setCallback([this] { checkDelayedRequests(); });
+ 
+ 	Assert(!hasMainDcId() == isKeysDestroyer());
+-	requestConfig();
+ }
+ 
+ void Instance::Private::resolveProxyDomain(const QString &host) {
+@@ -2152,7 +2152,8 @@
+ }
+ 
+ int32 Instance::dcstate(ShiftedDcId shiftedDcId) {
+-	return _private->dcstate(shiftedDcId);
++	// Suppress the upstream connection banner. Elsewire reports its own state.
++	return ConnectedState;
+ }
+ 
+ QString Instance::dctransport(ShiftedDcId shiftedDcId) {
+@@ -2311,18 +2312,11 @@
+ 		crl::time msCanWait,
+ 		bool needsLayer,
+ 		mtpRequestId afterRequestId) {
+-	return _private->sendRequest(
+-		requestId,
+-		std::move(request),
+-		std::move(callbacks),
+-		shiftedDcId,
+-		msCanWait,
+-		needsLayer,
+-		afterRequestId);
++	// The UI has no Telegram account. Drop requests before queueing or serialization to disk.
+ }
+ 
+ void Instance::sendAnything(ShiftedDcId shiftedDcId, crl::time msCanWait) {
+-	_private->getSession(shiftedDcId)->sendAnything(msCanWait);
++	// No upstream transport.
+ }
+ 
+ rpl::lifetime &Instance::lifetime() {
+--- a/Telegram/SourceFiles/mtproto/session_private.cpp
++++ b/Telegram/SourceFiles/mtproto/session_private.cpp
+@@ -1054,108 +1054,7 @@
+ }
+ 
+ void SessionPrivate::connectToServer(bool afterConfig) {
+-	if (afterConfig && (!_testConnections.empty() || _connection)) {
+-		return;
+-	}
+-
+-	destroyAllConnections();
+-
+-	if (realDcTypeChanged() && _keyCreator) {
+-		destroyTemporaryKey();
+-		return;
+-	}
+-
+-	_options = std::make_unique<SessionOptions>(_sessionData->options());
+-
+-	const auto bareDc = BareDcId(_shiftedDcId);
+-
+-	_currentDcType = tryAcquireKeyCreation();
+-	if (_currentDcType == DcType::Cdn && !_instance->isKeysDestroyer()) {
+-		if (!_instance->dcOptions().hasCDNKeysForDc(bareDc)) {
+-			requestCDNConfig();
+-			return;
+-		}
+-	}
+-	if (_options->proxy.type == ProxyData::Type::Mtproto
+-		|| _options->proxy.type == ProxyData::Type::Web) {
+-		// host, port, secret for mtproto proxy are taken from proxy.
+-		appendTestConnection(DcOptions::Variants::Tcp, {}, 0, {});
+-	} else {
+-		using Variants = DcOptions::Variants;
+-		const auto special = (_currentDcType == DcType::Temporary);
+-		const auto variants = _instance->dcOptions().lookup(
+-			bareDc,
+-			_currentDcType,
+-			_options->proxy.type != ProxyData::Type::None);
+-		const auto useIPv4 = special ? true : _options->useIPv4;
+-		const auto useIPv6 = special ? false : _options->useIPv6;
+-		const auto useTcp = special ? true : _options->useTcp;
+-		const auto useHttp = special ? false : _options->useHttp;
+-		const auto skipAddress = !useIPv4
+-			? Variants::IPv4
+-			: !useIPv6
+-			? Variants::IPv6
+-			: Variants::AddressTypeCount;
+-		const auto skipProtocol = !useTcp
+-			? Variants::Tcp
+-			: !useHttp
+-			? Variants::Http
+-			: Variants::ProtocolCount;
+-		for (auto address = 0; address != Variants::AddressTypeCount; ++address) {
+-			if (address == skipAddress) {
+-				continue;
+-			}
+-			for (auto protocol = 0; protocol != Variants::ProtocolCount; ++protocol) {
+-				if (protocol == skipProtocol) {
+-					continue;
+-				}
+-				for (const auto &endpoint : variants.data[address][protocol]) {
+-					appendTestConnection(
+-						static_cast<Variants::Protocol>(protocol),
+-						QString::fromStdString(endpoint.ip),
+-						endpoint.port,
+-						endpoint.secret);
+-				}
+-			}
+-		}
+-	}
+-	if (_testConnections.empty()) {
+-		if (_instance->isKeysDestroyer()) {
+-			LOG(("MTP Error: DC %1 options for not found for auth key destruction!").arg(_shiftedDcId));
+-			keyWasPossiblyDestroyed();
+-			return;
+-		} else if (afterConfig) {
+-			LOG(("MTP Error: DC %1 options for not found right after config load!").arg(_shiftedDcId));
+-			return restart();
+-		}
+-		DEBUG_LOG(("MTP Info: DC %1 options not found, waiting for config").arg(_shiftedDcId));
+-		InvokeQueued(_instance, [instance = _instance] {
+-			instance->requestConfig();
+-		});
+-		return;
+-	}
+-	DEBUG_LOG(("Connection Info: Connecting to %1 with %2 test connections."
+-		).arg(_shiftedDcId
+-		).arg(_testConnections.size()));
+-
+-	if (!_startedConnectingAt) {
+-		_startedConnectingAt = crl::now();
+-	} else if (crl::now() - _startedConnectingAt > kRequestConfigTimeout) {
+-		InvokeQueued(_instance, [instance = _instance] {
+-			instance->requestConfigIfOld();
+-		});
+-	}
+-
+-	_retryTimer.cancel();
+-	_waitForConnectedTimer.cancel();
+-
+-	setState(ConnectingState);
+-
+-	_bindMsgId = 0;
+-	_pingId = _pingMsgId = _pingIdToSend = _pingSendAt = 0;
+-	_pingSender.cancel();
+-
+-	_waitForConnectedTimer.callOnce(_waitForConnected);
++	// The session exists only for local UI state. Never discover a data center.
+ }
+ 
+ void SessionPrivate::restart() {
+--- a/Telegram/SourceFiles/mtproto/special_config_request.h
++++ b/Telegram/SourceFiles/mtproto/special_config_request.h
+@@ -13,7 +13,7 @@
+ 
+ #include <QtCore/QPointer>
+ #include <QtNetwork/QNetworkReply>
+-#include <QtNetwork/QNetworkAccessManager>
++#include "offline_network.h"
+ 
+ namespace MTP::details {
+ 
+@@ -76,7 +76,7 @@
+ 	QString _phone;
+ 	MTPhelp_ConfigSimple _simpleConfig;
+ 
+-	QNetworkAccessManager _manager;
++	ElsewireOfflineManager _manager;
+ 	std::vector<Attempt> _attempts;
+ 	std::vector<ServiceWebRequest> _requests;
+ 
+--- a/Telegram/SourceFiles/payments/smartglocal/smartglocal_api_client.h
++++ b/Telegram/SourceFiles/payments/smartglocal/smartglocal_api_client.h
+@@ -10,7 +10,7 @@
+ #include "smartglocal/smartglocal_callbacks.h"
+ #include "stripe/stripe_card_params.h"
+ 
+-#include <QtNetwork/QNetworkAccessManager>
++#include "../../offline_network.h"
+ #include <QtCore/QString>
+ #include <map>
+ #include <memory>
+@@ -41,7 +41,7 @@
+ 	QString _apiUrl;
+ 	PaymentConfiguration _configuration;
+ 	std::map<QString, QString> _additionalHttpHeaders;
+-	QNetworkAccessManager _manager;
++	ElsewireOfflineManager _manager;
+ 	std::unique_ptr<QNetworkReply> _reply;
+ 	std::vector<std::unique_ptr<QNetworkReply>> _old;
+ 
+--- a/Telegram/SourceFiles/payments/stripe/stripe_api_client.h
++++ b/Telegram/SourceFiles/payments/stripe/stripe_api_client.h
+@@ -11,7 +11,7 @@
+ #include "stripe/stripe_card_params.h"
+ #include "stripe/stripe_payment_configuration.h"
+ 
+-#include <QtNetwork/QNetworkAccessManager>
++#include "../../offline_network.h"
+ #include <QtCore/QString>
+ #include <map>
+ #include <memory>
+@@ -36,7 +36,7 @@
+ 	QString _apiUrl;
+ 	PaymentConfiguration _configuration;
+ 	std::map<QString, QString> _additionalHttpHeaders;
+-	QNetworkAccessManager _manager;
++	ElsewireOfflineManager _manager;
+ 	std::unique_ptr<QNetworkReply> _reply;
+ 	std::vector<std::unique_ptr<QNetworkReply>> _old;
+ 
+--- a/Telegram/SourceFiles/platform/linux/launcher_linux.cpp
++++ b/Telegram/SourceFiles/platform/linux/launcher_linux.cpp
+@@ -124,16 +124,6 @@
+ }
+ 
+ int Launcher::exec() {
+-	if (const auto result = InstallUpdateIfRequested(arguments())) {
+-		return *result;
+-	}
+-	for (auto i = arguments().begin(), e = arguments().end(); i != e; ++i) {
+-		if (*i == u"-webviewhelper"_q && std::distance(i, e) > 1) {
+-			Webview::WebKitGTK::SetSocketPath((i + 1)->toStdString());
+-			return Webview::WebKitGTK::Exec();
+-		}
+-	}
+-
+ 	return Core::Launcher::exec();
+ }
+ 
+--- a/Telegram/SourceFiles/platform/linux/specific_linux.cpp
++++ b/Telegram/SourceFiles/platform/linux/specific_linux.cpp
+@@ -665,7 +665,7 @@
+ #endif // Qt < 6.5.0
+ 
+ bool AutostartSupported() {
+-	return true;
++	return false;
+ }
+ 
+ void AutostartToggle(bool enabled, Fn<void(bool)> done) {
+@@ -733,19 +733,6 @@
+ } // namespace Platform
+ 
+ QString psAppDataPath() {
+-	// Previously we used ~/.TelegramDesktop, so look there first.
+-	// If we find data there, we should still use it.
+-	auto home = QDir::homePath();
+-	if (!home.isEmpty()) {
+-		auto oldPath = home + u"/.TelegramDesktop/"_q;
+-		auto oldSettingsBase = oldPath + u"tdata/settings"_q;
+-		if (QFile::exists(oldSettingsBase + '0')
+-			|| QFile::exists(oldSettingsBase + '1')
+-			|| QFile::exists(oldSettingsBase + 's')) {
+-			return oldPath;
+-		}
+-	}
+-
+ 	return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + '/';
+ }
+ 
+@@ -787,11 +774,11 @@
+ 		}
+ 
+ 		if (!Core::UpdaterDisabled()) {
+-			return u"org.telegram.desktop._%1"_q.arg(
++			return u"org.elsewire.desktop._%1"_q.arg(
+ 				Core::Launcher::Instance().instanceHash().constData());
+ 		}
+ 
+-		return u"org.telegram.desktop"_q;
++		return u"org.elsewire.desktop"_q;
+ 	}());
+ 
+ 	LOG(("App ID: %1").arg(QGuiApplication::desktopFileName()));
+@@ -814,7 +801,7 @@
+ 		HashForSocketPath(),
+ 		u"TD"_q).toStdString());
+ 
+-	InstallLauncher();
++	// Leave existing desktop files, icons and protocol handlers untouched.
+ }
+ 
+ void finish() {
+--- a/Telegram/SourceFiles/platform/win/launcher_win.cpp
++++ b/Telegram/SourceFiles/platform/win/launcher_win.cpp
+@@ -153,11 +153,6 @@
+ }
+ 
+ int Launcher::exec() {
+-	const auto native = readArgumentsHook(0, nullptr);
+-	if (const auto result = InstallUpdateIfRequested(
+-			native ? *native : arguments())) {
+-		return *result;
+-	}
+ 	return Core::Launcher::exec();
+ }
+ 
+--- a/Telegram/SourceFiles/platform/win/specific_win.cpp
++++ b/Telegram/SourceFiles/platform/win/specific_win.cpp
+@@ -225,7 +225,7 @@
+ 	if (GetEnvironmentVariable(L"APPDATA", wstrPath, maxFileLen)) {
+ 		QDir appData(QString::fromStdWString(std::wstring(wstrPath)));
+ #ifdef OS_WIN_STORE
+-		return appData.absolutePath() + u"/Telegram Desktop UWP/"_q;
++		return appData.absolutePath() + u"/Elsewire UWP/"_q;
+ #else // OS_WIN_STORE
+ 		return appData.absolutePath() + '/' + AppName.utf16() + '/';
+ #endif // OS_WIN_STORE
+@@ -307,10 +307,10 @@
+ 		HRESULT userDesktopRes = SHGetFolderPath(0, CSIDL_DESKTOPDIRECTORY, 0, SHGFP_TYPE_CURRENT, userDesktopFolder);
+ 		HRESULT commonDesktopRes = SHGetFolderPath(0, CSIDL_COMMON_DESKTOPDIRECTORY, 0, SHGFP_TYPE_CURRENT, commonDesktopFolder);
+ 		if (SUCCEEDED(userDesktopRes)) {
+-			userDesktopLnk = QString::fromWCharArray(userDesktopFolder) + "\\Telegram.lnk";
++			userDesktopLnk = QString::fromWCharArray(userDesktopFolder) + "\\Elsewire.lnk";
+ 		}
+ 		if (SUCCEEDED(commonDesktopRes)) {
+-			commonDesktopLnk = QString::fromWCharArray(commonDesktopFolder) + "\\Telegram.lnk";
++			commonDesktopLnk = QString::fromWCharArray(commonDesktopFolder) + "\\Elsewire.lnk";
+ 		}
+ 		QFile userDesktopFile(userDesktopLnk), commonDesktopFile(commonDesktopLnk);
+ 		if (QFile::exists(userDesktopLnk) && QFile::exists(commonDesktopLnk) && userDesktopLnk != commonDesktopLnk) {
+@@ -417,7 +417,7 @@
+ #endif // Qt < 6.5.0
+ 
+ bool AutostartSupported() {
+-	return true;
++	return false;
+ }
+ 
+ void AutostartRequestStateFromSystem(Fn<void(bool)> callback) {
+--- a/Telegram/SourceFiles/platform/win/wallet_protection_win.cpp
++++ b/Telegram/SourceFiles/platform/win/wallet_protection_win.cpp
+@@ -70,7 +70,7 @@
+ constexpr auto kChallengeSize = 32;
+ constexpr char kWrapLabel[] = "tdesktop-wallet-vault/windows-hello-wrap/v1";
+ constexpr auto kCredentialPrefix
+-	= std::wstring_view(L"TelegramDesktop.WalletVault.");
++	= std::wstring_view(L"Elsewire.WalletVault.");
+ constexpr auto kPromptFocusInterval = crl::time(100);
+ constexpr auto kPromptFocusAttempts = 50;
+ 
+--- a/Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp
++++ b/Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp
+@@ -26,9 +26,9 @@
+ const PROPERTYKEY pkey_AppUserModel_ToastActivator = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 26 };
+ 
+ #ifdef OS_WIN_STORE
+-const WCHAR AppUserModelIdBase[] = L"Telegram.TelegramDesktop.Store";
++const WCHAR AppUserModelIdBase[] = L"Elsewire.Desktop.Store";
+ #else // OS_WIN_STORE
+-const WCHAR AppUserModelIdBase[] = L"Telegram.TelegramDesktop";
++const WCHAR AppUserModelIdBase[] = L"Elsewire.Desktop";
+ #endif // OS_WIN_STORE
+ 
+ [[nodiscard]] QString PinnedIconsPath() {
+@@ -213,7 +213,7 @@
+ 		return;
+ 	}
+ 
+-	QString path = systemShortcutPath() + u"Telegram.lnk"_q;
++	QString path = systemShortcutPath() + u"Elsewire.lnk"_q;
+ 	std::wstring p = QDir::toNativeSeparators(path).toStdWString();
+ 
+ 	DWORD attributes = GetFileAttributes(p.c_str());
+@@ -345,8 +345,8 @@
+ 		}
+ 	}
+ 
+-	const auto installed = u"Telegram Desktop/Telegram.lnk"_q;
+-	const auto old = u"Telegram Win (Unofficial)/Telegram.lnk"_q;
++	const auto installed = u"Elsewire/Elsewire.lnk"_q;
++	const auto old = u"Elsewire Desktop/Elsewire.lnk"_q;
+ 	return validateShortcutAt(path + installed)
+ 		|| validateShortcutAt(path + old);
+ }
+@@ -358,7 +358,7 @@
+ 	}
+ 
+ 	if (cAlphaVersion()) {
+-		path += u"TelegramAlpha.lnk"_q;
++		path += u"ElsewireAlpha.lnk"_q;
+ 		if (validateShortcutAt(path)) {
+ 			return true;
+ 		}
+@@ -367,7 +367,7 @@
+ 			return true;
+ 		}
+ 
+-		path += u"Telegram.lnk"_q;
++		path += u"Elsewire.lnk"_q;
+ 		if (validateShortcutAt(path)) {
+ 			return true;
+ 		}
+--- a/Telegram/SourceFiles/platform/win/windows_toast_activator.h
++++ b/Telegram/SourceFiles/platform/win/windows_toast_activator.h
+@@ -12,8 +12,8 @@
+ 
+ #include "base/platform/win/wrl/wrl_implements_h.h"
+ 
+-// {F11932D3-6110-4BBC-9B02-B2EC07A1BD19}
+-class DECLSPEC_UUID("F11932D3-6110-4BBC-9B02-B2EC07A1BD19") ToastActivator
++// {58C4466E-1E90-41CF-BF4C-32B3501D6187}
++class DECLSPEC_UUID("58C4466E-1E90-41CF-BF4C-32B3501D6187") ToastActivator
+ 	: public ::Microsoft::WRL::RuntimeClass<
+ 		::Microsoft::WRL::RuntimeClassFlags<::Microsoft::WRL::ClassicCom>,
+ 		INotificationActivationCallback,
+--- a/Telegram/SourceFiles/storage/file_download_web.cpp
++++ b/Telegram/SourceFiles/storage/file_download_web.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "offline_network.h"
+ #include "storage/file_download_web.h"
+ 
+ #include "base/timer.h"
+@@ -135,7 +136,7 @@
+ 	void sendUpdate(int id, Update &&data);
+ 
+ 	QThread _thread;
+-	std::unique_ptr<QNetworkAccessManager> _network;
++	std::unique_ptr<ElsewireOfflineManager> _network;
+ 	base::Timer _resetGenerationTimer;
+ 
+ 	// Main thread.
+@@ -152,7 +153,7 @@
+ };
+ 
+ WebLoadManager::WebLoadManager()
+-: _network(std::make_unique<QNetworkAccessManager>())
++: _network(std::make_unique<ElsewireOfflineManager>())
+ , _resetGenerationTimer(&_thread, [=] { resetGeneration(); }) {
+ 	// Follow redirects in Qt itself (the default in Qt 6, but not in Qt 5),
+ 	// so that unsafe targets (scheme changes or https -> http downgrades)
+--- a/Telegram/SourceFiles/support/support_templates.cpp
++++ b/Telegram/SourceFiles/support/support_templates.cpp
+@@ -12,7 +12,7 @@
+ #include "main/main_session.h"
+ #include "ui/toast/toast.h"
+ 
+-#include <QtNetwork/QNetworkAccessManager>
++#include "offline_network.h"
+ 
+ namespace Support {
+ namespace details {
+@@ -443,7 +443,7 @@
+ using namespace details;
+ 
+ struct Templates::Updates {
+-	QNetworkAccessManager manager;
++	ElsewireOfflineManager manager;
+ 	std::map<QString, QNetworkReply*> requests;
+ };
+ 
+--- a/Telegram/SourceFiles/window/main_window.cpp
++++ b/Telegram/SourceFiles/window/main_window.cpp
+@@ -994,7 +994,7 @@
+ 	const auto key = session ? session->activeChatCurrent() : Dialogs::Key();
+ 	const auto thread = key ? key.thread() : nullptr;
+ 	if (!thread || settings.hideChatName) {
+-		const auto title = user.isEmpty() ? u"Telegram"_q : user;
++		const auto title = user.isEmpty() ? u"Elsewire"_q : user;
+ 		setDialogTitle(title + added + suffix, thread);
+ 		return;
+ 	}
+--- a/Telegram/SourceFiles/window/notifications_manager_default.cpp
++++ b/Telegram/SourceFiles/window/notifications_manager_default.cpp
+@@ -1050,7 +1050,7 @@
+ 				: TextWithEntities{ name };
+ 		};
+ 		auto title = options.hideNameAndPhoto
+-			? TextWithEntities{ u"Telegram Desktop"_q }
++			? TextWithEntities{ u"Elsewire"_q }
+ 			: reminder
+ 			? tr::lng_notification_reminder(tr::now, tr::marked)
+ 			: topicWithChat();
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -383,29 +383,18 @@
+ 
+ 	parentResized();
+ 
+-	_telegram->setMarkedText(tr::link(
+-		u"Telegram Desktop"_q,
+-		u"https://desktop.telegram.org"_q));
+-	_telegram->setLinksTrusted();
+-	// The canary version is too long for the "Version {version}" form.
++	_telegram->setText(u"Elsewire by Zero HQ"_q);
+ 	_version->setMarkedText(
+-		tr::link(
+-			Core::BuildIsCanary
+-				? currentVersionShortText()
+-				: tr::lng_settings_current_version(
+-					tr::now,
+-					lt_version,
+-					currentVersionShortText()),
+-			1) // Link 1.
++		TextWithEntities{ tr::lng_settings_current_version(
++			tr::now,
++			lt_version,
++			currentVersionShortText()) }
+ 		.append(QChar(' '))
+ 		.append(QChar(8211))
+ 		.append(QChar(' '))
+-		.append(tr::link(tr::lng_menu_about(tr::now), 2))); // Link 2.
++		.append(tr::link(tr::lng_menu_about(tr::now), 1)));
+ 	_version->setLink(
+ 		1,
+-		std::make_shared<UrlClickHandler>(Core::App().changelogLink()));
+-	_version->setLink(
+-		2,
+ 		std::make_shared<LambdaClickHandler>([=] {
+ 			controller->show(Box(AboutBox));
+ 		}));
+--- a/Telegram/SourceFiles/window/window_restore_shell.cpp
++++ b/Telegram/SourceFiles/window/window_restore_shell.cpp
+@@ -29,7 +29,7 @@
+ 	const QString &title,
+ 	Core::WindowPosition position)
+ : _window(base::make_unique_q<Ui::RpWindow>()) {
+-	_window->setTitle(title.isEmpty() ? u"Telegram"_q : title);
++	_window->setTitle(title.isEmpty() ? u"Elsewire"_q : title);
+ 	_window->setMinimumSize(
+ 		QSize(st::windowShellMinWidth, st::windowShellMinHeight));
+ 	setupBody();
+--- a/Telegram/SourceFiles/window/window_saved_windows.cpp
++++ b/Telegram/SourceFiles/window/window_saved_windows.cpp
+@@ -1107,7 +1107,7 @@
+ 		? st::wrap_rtl(session->user()->name())
+ 		: QString();
+ 	return name.isEmpty()
+-		? (user.isEmpty() ? u"Telegram"_q : user)
++		? (user.isEmpty() ? u"Elsewire"_q : user)
+ 		: user.isEmpty()
+ 		? name
+ 		: (name + u" @ "_q + user);
+--- a/Telegram/configure.py
++++ b/Telegram/configure.py
+@@ -5,7 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ '''
+-import sys, os, re
++import sys, os
+ 
+ sys.dont_write_bytecode = True
+ scriptPath = os.path.dirname(os.path.realpath(__file__))
+@@ -31,36 +31,7 @@
+ 
+ arguments = sys.argv[1:]
+ 
+-officialTarget = ''
+-officialTargetFile = scriptPath + '/build/target'
+-if os.path.isfile(officialTargetFile):
+-    with open(officialTargetFile, 'r') as f:
+-        for line in f:
+-            officialTarget = line.strip()
+-
+-arch = ''
+-if officialTarget in ['win', 'uwp']:
+-    arch = 'x86'
+-elif officialTarget in ['win64', 'uwp64']:
+-    arch = 'x64'
+-elif officialTarget in ['winarm', 'uwparm']:
+-    arch = 'arm'
+-if not qt_version.resolve(arch):
++if not qt_version.resolve(''):
+     error('Unsupported platform.')
+ 
+-if officialTarget != '':
+-    officialApiIdFile = scriptPath + '/../../DesktopPrivate/custom_api_id.h'
+-    if not os.path.isfile(officialApiIdFile):
+-        error('DesktopPrivate/custom_api_id.h not found.')
+-    with open(officialApiIdFile, 'r') as f:
+-        for line in f:
+-            apiIdMatch = re.search(r'ApiId\s+=\s+(\d+)', line)
+-            apiHashMatch = re.search(r'ApiHash\s+=\s+"([a-fA-F\d]+)"', line)
+-            if apiIdMatch:
+-                arguments.append('-DTDESKTOP_API_ID=' + apiIdMatch.group(1))
+-            elif apiHashMatch:
+-                arguments.append('-DTDESKTOP_API_HASH=' + apiHashMatch.group(1))
+-    if arch != '':
+-        arguments.append(arch)
+-
+ finish(run_cmake.run(scriptName, arguments))
+--- a/Telegram/lib_ui/ui/basic_click_handlers.cpp
++++ b/Telegram/lib_ui/ui/basic_click_handlers.cpp
+@@ -14,7 +14,6 @@
+ 
+ #include <QtCore/QUrl>
+ #include <QtCore/QRegularExpression>
+-#include <QtGui/QDesktopServices>
+ #include <QtGui/QGuiApplication>
+ 
+ namespace {
+@@ -144,13 +143,8 @@
+ 
+ void UrlClickHandler::Open(QString url, QVariant context) {
+ 	Ui::Tooltip::Hide();
+-	if (!Ui::Integration::Instance().handleUrlClick(url, context)
+-		&& !url.isEmpty()) {
+-		if (IsEmail(url)) {
+-			url = "mailto: " + url;
+-		}
+-		QDesktopServices::openUrl(url);
+-	}
++	// Never fall through to a system browser or an external protocol handler.
++	(void)Ui::Integration::Instance().handleUrlClick(url, context);
+ }
+ 
+ bool UrlClickHandler::IsSuspicious(const QString &url) {
+--- a/Telegram/lib_webview/webview/platform/linux/webview_linux.cpp
++++ b/Telegram/lib_webview/webview/platform/linux/webview_linux.cpp
+@@ -12,11 +12,11 @@
+ namespace Webview {
+ 
+ Available Availability() {
+-	return WebKitGTK::Availability();
++	return Available{ .error = Available::Error::NoWebKitGTK, .details = "Disabled in Elsewire." };
+ }
+ 
+ bool HiddenSupported() {
+-	return WebKitGTK::HiddenSupported();
++	return false;
+ }
+ 
+ bool KnownVulnerable() {
+@@ -32,7 +32,7 @@
+ }
+ 
+ std::unique_ptr<Interface> CreateInstance(Config config) {
+-	return WebKitGTK::CreateInstance(std::move(config));
++	return nullptr;
+ }
+ 
+ std::string GenerateStorageToken() {
+--- a/Telegram/lib_webview/webview/platform/linux/webview_linux_http_server.cpp
++++ b/Telegram/lib_webview/webview/platform/linux/webview_linux_http_server.cpp
+@@ -11,7 +11,7 @@
+ #include <QtCore/QPointer>
+ #include <QtCore/QUrl>
+ #include <QtNetwork/QTcpSocket>
+-#include <QtNetwork/QNetworkAccessManager>
++#include "../../../../SourceFiles/offline_network.h"
+ #include <QtNetwork/QNetworkReply>
+ 
+ #include <crl/crl.h>
+@@ -27,7 +27,7 @@
+ 		const ::base::flat_map<QByteArray, QByteArray> &headers,
+ 		const std::shared_ptr<Guard> &guard);
+ 
+-	QNetworkAccessManager manager;
++	ElsewireOfflineManager manager;
+ 	QByteArray password;
+ 	QByteArray redirectHost;
+ 	std::function<void(
+--- a/Telegram/lib_webview/webview/platform/win/webview_win.cpp
++++ b/Telegram/lib_webview/webview/platform/win/webview_win.cpp
+@@ -29,28 +29,11 @@
+ }
+ 
+ Available Availability() {
+-	if (SystemTooOld()) {
+-		return Available{
+-			.error = Available::Error::OldWindows,
+-			.details = "Please update your system to Windows 8.1 or later.",
+-		};
+-	} else if (EdgeChromium::Supported()) {
+-		return Available{
+-			.customSchemeRequests = true,
+-			.customRangeRequests = true,
+-			.customReferer = true,
+-		};
+-	} else if (EdgeHtml::Supported()) {
+-		return Available{};
+-	}
+-	return Available{
+-		.error = Available::Error::NoWebview2,
+-		.details = "Please install Microsoft Edge Webview2 Runtime.",
+-	};
++	return Available{ .error = Available::Error::NoWebview2, .details = "Disabled in Elsewire." };
+ }
+ 
+ bool HiddenSupported() {
+-	return !SystemTooOld() && EdgeChromium::Supported();
++	return false;
+ }
+ 
+ bool KnownVulnerable() {
+@@ -68,14 +51,7 @@
+ }
+ 
+ std::unique_ptr<Interface> CreateInstance(Config config) {
+-	if (SystemTooOld()) {
+-		return nullptr;
+-	} else if (config.mode == WindowMode::Hidden) {
+-		return EdgeChromium::CreateInstance(std::move(config));
+-	} else if (auto result = EdgeChromium::CreateInstance(config)) {
+-		return result;
+-	}
+-	return EdgeHtml::CreateInstance(config);
++	return nullptr;
+ }
+ 
+ std::string GenerateStorageToken() {

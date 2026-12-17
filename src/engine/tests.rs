@@ -211,7 +211,11 @@ impl Server {
         let mut engine = self.open();
         assert!(engine.handle(login(test_password())).screen == Screen::Chat);
         assert_eq!(
-            engine.handle(Action::Lookup("@fern".into())).selected,
+            engine
+                .handle(Action::Lookup {
+                    username: "@fern".into()
+                })
+                .selected,
             Some(PEER)
         );
         engine
@@ -292,11 +296,13 @@ fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
     let mut engine = unlock();
     assert!(engine.handle(login(test_password())).screen == Screen::Chat);
     let public = server.0.borrow().device.clone();
-    engine.handle(Action::Lookup("fern".into()));
+    engine.handle(Action::Lookup {
+        username: "fern".into(),
+    });
     server.0.borrow_mut().reject = Some("unauthenticated");
     let expired = engine.handle(send("recover me"));
     assert!(expired.queued && expired.can_discard);
-    assert!(engine.handle(Action::Lock).screen == Screen::Locked);
+    assert!(engine.handle(Action::Lock {}).screen == Screen::Locked);
 
     let mut engine = unlock();
     assert!(engine.view.screen == Screen::Auth && engine.view.can_discard);
@@ -305,8 +311,10 @@ fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
     assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert_eq!(server.0.borrow().device, public);
     // Discard is only available from the recovery screen.
-    assert!(engine.handle(Action::Logout).screen == Screen::Totp);
-    let restored = engine.handle(Action::Totp(Secret::new("123456".into())));
+    assert!(engine.handle(Action::Logout {}).screen == Screen::Totp);
+    let restored = engine.handle(Action::Totp {
+        code: Secret::new("123456".into()),
+    });
     assert!(restored.screen == Screen::Chat);
     assert_eq!(restored.messages.len(), 1);
     assert_eq!(restored.messages[0].text, "recover me");
@@ -330,34 +338,40 @@ fn device_proof_totp_and_restore() {
     assert!(server.0.borrow().saved.is_empty());
     assert!(
         engine
-            .handle(Action::Totp(Secret::new("999999".into())))
+            .handle(Action::Totp {
+                code: Secret::new("999999".into())
+            })
             .screen
             == Screen::Auth
     );
     assert!(
         engine
-            .handle(Action::Totp(Secret::new("123456".into())))
+            .handle(Action::Totp {
+                code: Secret::new("123456".into())
+            })
             .screen
             == Screen::Auth
     );
     assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert!(
         engine
-            .handle(Action::Totp(Secret::new("123456".into())))
+            .handle(Action::Totp {
+                code: Secret::new("123456".into())
+            })
             .screen
             == Screen::Chat
     );
     let bytes = server.0.borrow().saved.clone();
     assert!(!String::from_utf8_lossy(&bytes).contains(test_password()));
     let key = server.0.borrow().device.clone();
-    engine.handle(Action::Lock);
+    engine.handle(Action::Lock {});
     let mut engine = server.open();
     assert!(engine.view.screen == Screen::Chat);
     server.0.borrow_mut().reject = Some("unauthenticated");
-    assert!(engine.handle(Action::Poll).screen == Screen::Auth);
+    assert!(engine.handle(Action::Poll { compact: false }).screen == Screen::Auth);
     assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert_eq!(server.0.borrow().device, key);
-    assert!(engine.handle(Action::Lock).screen == Screen::Locked);
+    assert!(engine.handle(Action::Lock {}).screen == Screen::Locked);
 }
 
 #[test]
@@ -379,7 +393,7 @@ fn signup_and_offline_logout() {
     });
     assert!(view.screen == Screen::Chat);
     server.0.borrow_mut().offline = true;
-    let signed_out = engine.handle(Action::Logout);
+    let signed_out = engine.handle(Action::Logout {});
     assert!(signed_out.screen == Screen::Auth && signed_out.error.contains("locally"));
     assert!(server.0.borrow().saved.is_empty());
 }
@@ -396,22 +410,52 @@ fn text_boundaries_and_compact_poll() {
     let sent = engine.handle(send(&body));
     assert!(sent.queued && sent.selected.is_none());
     assert_eq!(sent.messages[0].status, "accepted");
+    assert_eq!(sent.messages[0].accepted_at_ms, Some(1));
     let mut delivered = server.0.borrow().sent[0].clone();
     delivered.delivered = true;
     server.0.borrow_mut().incoming.push(wire::Event {
         cursor: 1,
         message: Some(delivered),
     });
-    let updated = engine.handle(Action::Poll);
+    let updated = engine.handle(Action::Poll { compact: false });
     assert_eq!(updated.messages[0].status, "delivered");
     assert_eq!(sent.messages[0].status, "accepted");
-    let idle = engine.handle(Action::Poll);
+    let idle = engine.handle(Action::Poll { compact: false });
     assert!(std::sync::Arc::ptr_eq(&updated.messages, &idle.messages));
     assert!(std::sync::Arc::ptr_eq(&updated.peers, &idle.peers));
     assert!(!idle.queued);
     assert_eq!(idle.messages.len(), 1);
     assert_eq!(idle.messages[0].text, body);
     assert_eq!(idle.messages[0].peer, PEER);
+}
+
+#[test]
+fn compact_replies_only_reuse_identical_chat_views() {
+    let server = Server::default();
+    let mut engine = server.chat();
+    let poll = || Action::Poll { compact: true };
+    let status = || Action::VoiceStatus { compact: true };
+
+    // The first idle poll still needs to clear the last lookup selection.
+    assert!(engine.dispatch(poll()).unwrap().selected.is_none());
+    assert!(engine.dispatch(poll()).is_none());
+    assert!(engine.dispatch(status()).is_none());
+    assert!(engine.dispatch(Action::Poll { compact: false }).is_some());
+
+    assert!(engine.dispatch(send("hello")).unwrap().queued);
+    assert!(!engine.dispatch(status()).unwrap().queued);
+    assert!(engine.dispatch(status()).is_none());
+    server.0.borrow_mut().offline = true;
+    assert!(!engine.dispatch(poll()).unwrap().error.is_empty());
+    server.0.borrow_mut().offline = false;
+    assert!(engine.dispatch(poll()).unwrap().error.is_empty());
+    assert!(engine.dispatch(poll()).is_none());
+
+    server.0.borrow_mut().reject = Some("unauthenticated");
+    assert!(engine.dispatch(poll()).unwrap().screen == Screen::Auth);
+    for _ in 0..2 {
+        assert!(engine.dispatch(status()).unwrap().screen == Screen::Auth);
+    }
 }
 
 #[test]
@@ -436,8 +480,8 @@ fn failed_writes_stop_sends_and_receipts() {
             ..Default::default()
         }),
     });
-    assert!(engine.handle(Action::Poll).screen == Screen::Locked);
-    engine.handle(Action::Poll);
+    assert!(engine.handle(Action::Poll { compact: false }).screen == Screen::Locked);
+    engine.handle(Action::Poll { compact: false });
     assert!(server.0.borrow().receipts.is_empty());
 }
 
@@ -450,7 +494,7 @@ fn restart_reconciles_pending_and_preserves_terminal_errors() {
     assert!(sent.queued && !sent.error.is_empty());
     let request_id = sent.messages[0].request_id.clone();
     assert_eq!(sent.messages[0].status, "pending");
-    engine.handle(Action::Lock);
+    engine.handle(Action::Lock {});
     let mut engine = server.open();
     assert_eq!(engine.view.messages[0].request_id, request_id);
     let accepted = server.0.borrow().sent[0].clone();
@@ -458,13 +502,13 @@ fn restart_reconciles_pending_and_preserves_terminal_errors() {
         cursor: 1,
         message: Some(accepted),
     });
-    let merged = engine.handle(Action::Retry(request_id));
+    let merged = engine.handle(Action::Retry { request_id });
     assert_eq!(merged.messages.len(), 1);
     assert_eq!(merged.messages[0].status, "accepted");
     assert_eq!(server.0.borrow().sent.len(), 1);
     server.0.borrow_mut().reject = Some("conflict");
     assert_eq!(engine.handle(send("conflict")).messages[1].status, "failed");
-    engine.handle(Action::Lock);
+    engine.handle(Action::Lock {});
     assert_eq!(server.open().view.messages[1].status, "failed");
 }
 
@@ -482,7 +526,7 @@ fn recovery_cannot_be_overwritten_by_registration() {
         email: EMAIL.into(),
     });
     assert_eq!(server.0.borrow().calls, calls);
-    assert!(!engine.handle(Action::Logout).can_discard);
+    assert!(!engine.handle(Action::Logout {}).can_discard);
     assert!(server.0.borrow().saved.is_empty());
 }
 
@@ -496,14 +540,16 @@ fn rate_limited_send_keeps_same_uuid_for_retry() {
     let calls = server.0.borrow().calls;
     assert!(
         engine
-            .handle(Action::Retry(id.clone()))
+            .handle(Action::Retry {
+                request_id: id.clone()
+            })
             .error
             .contains("seconds")
     );
     assert_eq!(server.0.borrow().calls, calls);
     engine.cooldown = None;
     server.0.borrow_mut().reject = None;
-    let sent = engine.handle(Action::Retry(id));
+    let sent = engine.handle(Action::Retry { request_id: id });
     assert_eq!(sent.messages[0].status, "accepted");
     let f = server.0.borrow();
     assert_eq!(f.sent[0].request_id, f.sent[1].request_id);
@@ -511,7 +557,7 @@ fn rate_limited_send_keeps_same_uuid_for_retry() {
 
 fn paired(server: &Server) -> Engine {
     let mut engine = server.chat();
-    let own = engine.handle(Action::InitCard).secret.card;
+    let own = engine.handle(Action::InitCard {}).secret.card;
     assert!(!own.is_empty());
     let refused = engine.handle(Action::Pair {
         peer: PEER,
@@ -557,6 +603,14 @@ fn paired(server: &Server) -> Engine {
 fn secret_send_waits_for_storage_and_retries_the_saved_envelope() {
     let server = Server::default();
     let mut engine = paired(&server);
+    for text in ["  ", "a\0b", &"猫".repeat(1366)] {
+        let view = engine.handle(Action::SecretSend {
+            peer: PEER,
+            text: text.into(),
+        });
+        assert!(!view.queued && view.error.contains("4096"));
+    }
+    assert!(server.0.borrow().secret_sends.is_empty());
     let send = || Action::SecretSend {
         peer: PEER,
         text: "private 🐾".into(),
@@ -573,13 +627,14 @@ fn secret_send_waits_for_storage_and_retries_the_saved_envelope() {
     let pending = engine.handle(send());
     assert!(pending.queued && pending.messages.is_empty());
     assert_eq!(pending.secret.messages[0].status, "pending");
+    assert_eq!(pending.secret.messages[0].accepted_at_ms, None);
     let id = pending.secret.messages[0].request_id.clone();
-    assert!(engine.handle(Action::Lock).secret.messages.is_empty());
+    assert!(engine.handle(Action::Lock {}).secret.messages.is_empty());
 
     server.0.borrow_mut().reject = None;
     let mut engine = server.open();
     assert_eq!(engine.view.secret.messages[0].request_id, id);
-    let accepted = engine.handle(Action::SecretRetry(id));
+    let accepted = engine.handle(Action::SecretRetry { request_id: id });
     assert_eq!(accepted.secret.messages[0].status, "accepted");
     let f = server.0.borrow();
     assert_eq!(f.secret_sends.len(), 2);
@@ -593,9 +648,108 @@ fn local_expiry_removes_the_private_session_before_another_call() {
     let mut engine = paired(&server);
     let calls = server.0.borrow().calls;
     engine.expires = 1;
-    let expired = engine.handle(Action::Poll);
+    let expired = engine.handle(Action::Poll { compact: false });
     assert!(expired.screen == Screen::Auth && expired.secret.card.is_empty());
     assert_eq!(server.0.borrow().calls, calls);
     let signed_in = engine.handle(login(test_password()));
     assert!(signed_in.screen == Screen::Chat && signed_in.secret.peers.is_empty());
+}
+
+#[test]
+fn native_projection_keeps_private_history_separate_and_ids_exact() {
+    let server = Server::default();
+    let mut engine = paired(&server);
+    let send: Action = serde_json::from_str(
+        r#"{"op":"secret_send","text":"🐾\nonly here","peer":9007199254740993}"#,
+    )
+    .unwrap();
+    let view = serde_json::to_value(engine.handle(send)).unwrap();
+    assert_eq!(view["own_id"], 1);
+    assert_eq!(view["username"], "sky");
+    assert_eq!(view["screen"], "chat");
+    assert_eq!(view["messages"], json!([]));
+    assert_eq!(view["secret"]["peers"], json!([PEER]));
+    let row = &view["secret"]["messages"][0];
+    assert_eq!(row["outgoing"], true);
+    assert_eq!(row["peer"], PEER);
+    assert_eq!(row["text"], "🐾\nonly here");
+    assert_eq!(row["status"], "accepted");
+    assert_eq!(row["request_id"].as_str().unwrap().len(), 36);
+    let mut public = view;
+    public["secret"] = Value::Null;
+    assert!(!public.to_string().contains("only here"));
+    for key in ["token", "state", "device", "password", "handle"] {
+        assert!(public.get(key).is_none());
+    }
+}
+
+#[test]
+fn voice_commands_require_a_paired_peer_and_current_call() {
+    let mut engine = Server::default().chat();
+    for action in [
+        Action::Listen {
+            peer: PEER,
+            contact: true,
+        },
+        Action::Dial { peer: PEER },
+        Action::Answer { peer: PEER },
+        Action::Mute {
+            peer: PEER,
+            enabled: true,
+        },
+    ] {
+        let view = engine.handle(action);
+        assert!(!view.error.is_empty() && view.voice.is_none());
+    }
+
+    let mut engine = paired(&Server::default());
+    let (call, listener) = Call::new(PEER, i64::MAX, false);
+    engine.call = Some(call);
+    listener.publish(Phase::Idle).unwrap();
+    let duplicate = engine.handle(Action::Listen {
+        peer: PEER,
+        contact: true,
+    });
+    assert!(duplicate.voice.is_some() && !duplicate.error.is_empty());
+    let status = || Action::VoiceStatus { compact: true };
+    assert!(engine.dispatch(status()).unwrap().error.is_empty());
+    assert!(engine.dispatch(status()).is_none());
+    listener.publish(Phase::Ringing).unwrap();
+    assert!(engine.dispatch(status()).is_some());
+    listener.publish(Phase::Idle).unwrap();
+    assert!(!engine.handle(Action::Dial { peer: 1 }).error.is_empty());
+    assert!(
+        !engine
+            .handle(Action::Answer { peer: PEER })
+            .error
+            .is_empty()
+    );
+    let view = engine.handle(Action::Dial { peer: PEER });
+    assert_eq!(
+        serde_json::to_value(view).unwrap()["voice"]["phase"],
+        "dialing"
+    );
+    assert!(engine.handle(Action::Hangup {}).voice.is_none());
+    assert!(listener.publish(Phase::Ringing).is_err());
+}
+
+#[test]
+fn closing_listener_blocks_replacement_even_across_lock() {
+    let server = Server::default();
+    let mut engine = paired(&server);
+    let (release, closing) = std::sync::mpsc::channel();
+    engine.voice = Some(std::thread::spawn(move || {
+        let _ = closing.recv();
+    }));
+    engine.handle(Action::Lock {});
+    engine.transport = Some(Box::new(server.clone()));
+    let saved = server.0.borrow().saved.clone();
+    engine.restore(Box::new(|_| Ok(())), &saved).unwrap();
+    let result = engine.handle(Action::Listen {
+        peer: PEER,
+        contact: false,
+    });
+    assert!(result.voice.is_none() && result.error.contains("still closing"));
+    release.send(()).unwrap();
+    engine.voice.take().unwrap().join().unwrap();
 }

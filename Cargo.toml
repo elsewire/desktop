@@ -1,23 +1,25 @@
 [package]
 name = "elsewire-desktop"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
 description = "Elsewire direct messaging for Linux and Windows"
 
+[[bin]]
+name = "elsewire-worker"
+path = "src/main.rs"
+
 [dependencies]
 libelsewire = { path = "../libelsewire" }
-eframe = { version = "0.33.3", default-features = false, features = ["glow","default_fonts","x11","wayland"] }
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.23"
 ring = "0.17"
 tempfile = "3"
 serde_json = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 directories = "6"
-image = { version = "0.25", default-features = false, features = ["png"] }
 cpal = "0.16"
 
 [profile.release]

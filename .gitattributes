@@ -1,0 +1,6 @@
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+*.cpp text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+LICENSE text eol=lf
+LEGAL text eol=lf
