@@ -9,8 +9,10 @@ use crate::{
     voice::{Call, Phase},
 };
 use elsewire_client::{Http, Transport, execute};
+use elsewire_protocol::{Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
@@ -81,6 +83,43 @@ struct Challenge {
 
 type Save = dyn FnMut(Zeroizing<Vec<u8>>) -> Result<(), String>;
 
+// A single poll may acknowledge an entire page one RPC at a time. Leave
+// room before the channel's 60 s timeout for the last 10 s HTTP request,
+// persisting partial progress and emitting the view.
+const RPC_START_WINDOW: Duration = Duration::from_secs(40);
+
+struct TimedTransport<'a> {
+    inner: &'a dyn Transport,
+    expired: &'a dyn Fn() -> bool,
+    interrupted: Cell<bool>,
+}
+
+impl Transport for TimedTransport<'_> {
+    fn origin(&self) -> &str {
+        self.inner.origin()
+    }
+
+    fn exchange(&self, request: &Request) -> Result<Response, elsewire_client::Error> {
+        if (self.expired)() {
+            self.interrupted.set(true);
+            // Unavailable leaves sends pending without an immediate network retry.
+            return Err(elsewire_client::Error::Unavailable);
+        }
+        self.inner.exchange(request)
+    }
+}
+
+impl TimedTransport<'_> {
+    fn execute(self, state: &str, command: Value) -> Value {
+        let mut reply = execute(&self, state, command);
+        // Keep the returned snapshot, including any receipts already confirmed.
+        if self.interrupted.into_inner() {
+            reply["error"] = "request_timeout".into();
+        }
+        reply
+    }
+}
+
 #[derive(Default)]
 pub struct Engine {
     save: Option<Box<Save>>,
@@ -88,6 +127,7 @@ pub struct Engine {
     record: Record,
     challenge: Option<Challenge>,
     cooldown: Option<Instant>,
+    rpc_deadline: Option<Instant>,
     expires: i64,
     view: View,
     call: Option<Call>,
@@ -110,6 +150,7 @@ impl Engine {
 
     /// Run on the same thread for the entire lifetime of the account.
     pub fn handle(&mut self, action: Action) -> View {
+        self.rpc_deadline = Instant::now().checked_add(RPC_START_WINDOW);
         self.view.error.clear();
         self.view.notice.clear();
         self.view.selected = None;
@@ -472,8 +513,12 @@ impl Engine {
     }
 
     fn request(&self, command: Value) -> Result<Value, String> {
-        let transport = self.transport.as_ref().ok_or(BAD_RECORD)?;
-        Ok(execute(transport.as_ref(), &self.record.state, command))
+        let transport = TimedTransport {
+            inner: self.transport.as_deref().ok_or(BAD_RECORD)?,
+            expired: &|| self.rpc_deadline.is_some_and(|end| Instant::now() >= end),
+            interrupted: Cell::new(false),
+        };
+        Ok(transport.execute(&self.record.state, command))
     }
 
     fn call(&mut self, command: Value) -> Result<Value, String> {
@@ -687,6 +732,7 @@ fn error_message(code: &str) -> &'static str {
         "conflict" => "This request conflicts with existing account or message data.",
         "rate_limited" => "Too many requests. Wait and try again.",
         "network" => "Could not reach the server. Check your connection.",
+        "request_timeout" => "The request timed out. Check your connection and try again.",
         "unavailable" => "The server is temporarily unavailable.",
         "invalid_response" => "The server returned an invalid response.",
         _ => "The request could not be completed.",
