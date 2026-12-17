@@ -1,8 +1,8 @@
 # Elsewire Desktop
 
-Elsewire Desktop by **Zero HQ** connects a native Linux and Windows interface to a [self-hosted Elsewire instance](https://github.com/elsewire/standalone/tree/v0.9.0). Version 0.9.0 uses a modified [Telegram Desktop 7.5.3](https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.3) application. A separate Rust worker handles the encrypted vault, authentication, messages and audio. Elsewire is independent of Telegram and uses its own accounts and services.
+Elsewire Desktop by **Zero HQ** connects to a [self-hosted Elsewire instance](https://github.com/elsewire/standalone/tree/v1.0.0). The Linux and Windows interface adapts [Telegram Desktop 7.5.3](https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.3). A separate Rust worker handles the encrypted vault, authentication, messages and audio. Elsewire is independent of Telegram and uses its own accounts and services.
 
-**Source preview.** Use disposable profiles and synthetic accounts. There are no public binaries. The Linux worker exchanged text with a bot and sent a message to Android in the 0.9.0 lab. The full Linux interface last completed a bot round trip on 0.8.0. The full Windows application and physical audio remain unverified.
+**1.0.0 is a source preview.** Use disposable profiles and synthetic accounts. There are no public binaries. The Linux worker and Windows worker under Wine exchanged text with each other and with [Android v0.7.0](https://github.com/elsewire/android/tree/v0.7.0) on an emulator. The full Windows application and physical audio remain unverified.
 
 ## Build and run
 
@@ -11,7 +11,7 @@ Start in a new directory. Reuse matching protocol and libelsewire checkouts if y
 ```sh
 git clone --branch v0.7.0 https://github.com/elsewire/protocol.git
 git clone --branch v0.7.0 https://github.com/elsewire/libelsewire.git
-git clone --branch v0.9.0 https://github.com/elsewire/desktop.git
+git clone --branch v1.0.0 https://github.com/elsewire/desktop.git
 cd desktop
 ```
 
@@ -28,7 +28,7 @@ The integration disables upstream networking, updates and crash reports. These c
 
 Use the same server origin on all clients. HTTP works only on loopback. On another machine or VM, forward the gateway over a private tunnel to the same loopback port or use HTTPS. Keep Mailpit private.
 
-Open the main menu or conversation menu for Elsewire controls. If a message stays pending, select its request ID and choose **Retry pending message** to reuse the original ID. The worker checks up to two pages of cloud events first. If it is still catching up, wait for sync and try again. A delayed acknowledgement can settle the message without a second send. An unavailable Secret Chat inbox no longer blocks this retry.
+Open the main menu or conversation menu for Elsewire controls. If a message stays pending, select its request ID and choose **Retry pending message** to reuse the original ID. The worker checks up to two pages of cloud events first. If it is still catching up, wait for sync and try again. A delayed acknowledgement can settle the message without a second send.
 
 Cloud delivery confirms receipt by a client. It cannot establish that the recipient read the message. Times marked **local** show when the app observed a message.
 
@@ -62,9 +62,9 @@ The vault holds one account, including its session, device key when present, con
 
 If the worker cannot confirm a save, check free space and permissions, unlock again and inspect pending messages before retrying. The file may already have been replaced. A record over 256 MiB after JSON escaping is rejected before replacement.
 
-### Worker checks in 0.9.0
+### Slow connections
 
-On Linux x86-64, workers from 0.8.0 and 0.9.0 each opened an encrypted profile written by the other version without changing the file. With 16,384 synthetic messages of 4,096 bytes each, median peak memory during unlock fell from 354 to 287 MiB across three fresh processes per build. The worker now releases the decrypted record before constructing the view. Saving counts the encoded bytes first and encrypts one buffer in place. The worker still keeps the account and display history in memory and saves the full snapshot.
+When syncing a page of messages, the worker sends delivery receipts one at a time. After 40 seconds on one action it stops starting new requests, leaving time to finish the current request and save progress before the interface times out at 60 seconds. If you see a timeout, check the connection and let sync resume. Slow storage can still delay a save.
 
 ## Contributing and licensing
 

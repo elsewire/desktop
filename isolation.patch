@@ -107,8 +107,8 @@
  VS_VERSION_INFO VERSIONINFO
 - FILEVERSION 7,5,3,0
 - PRODUCTVERSION 7,5,3,0
-+ FILEVERSION 0,9,0,0
-+ PRODUCTVERSION 0,9,0,0
++ FILEVERSION 1,0,0,0
++ PRODUCTVERSION 1,0,0,0
   FILEFLAGSMASK 0x3fL
  #ifdef _DEBUG
   FILEFLAGS 0x1L
@@ -124,10 +124,10 @@
 -            VALUE "ProductVersion", "7.5.3.0"
 +            VALUE "CompanyName", "Elsewire contributors"
 +            VALUE "FileDescription", "Elsewire"
-+            VALUE "FileVersion", "0.9.0.0"
++            VALUE "FileVersion", "1.0.0.0"
 +            VALUE "LegalCopyright", "Copyright (C) 2014-2026 The Telegram Desktop Authors and Elsewire contributors"
 +            VALUE "ProductName", "Elsewire"
-+            VALUE "ProductVersion", "0.9.0.0"
++            VALUE "ProductVersion", "1.0.0.0"
          END
      END
      BLOCK "VarFileInfo"
@@ -565,7 +565,7 @@
 +constexpr auto AppFile = "Elsewire"_cs;
  constexpr auto AppVersion = 7005003;
 -constexpr auto AppVersionStr = "7.5.3";
-+constexpr auto AppVersionStr = "0.9.0";
++constexpr auto AppVersionStr = "1.0.0";
  constexpr auto AppBetaVersion = false;
  constexpr auto AppAlphaVersion = TDESKTOP_ALPHA_VERSION;
 --- a/Telegram/SourceFiles/core/websocket_client.cpp

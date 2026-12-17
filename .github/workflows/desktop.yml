@@ -93,5 +93,5 @@ jobs:
           & "./$bin/native-test$suffix" --expect-failure
           if ($LASTEXITCODE -ne 0) { throw "Missing worker was not handled" }
           Copy-Item "target/release/elsewire-worker$suffix" $bin
-          & "./$bin/native-test$suffix"
+          python native/tests/registration.py "./$bin/native-test$suffix"
           if ($LASTEXITCODE -ne 0) { throw "Native worker test failed" }
