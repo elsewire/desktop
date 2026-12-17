@@ -1,12 +1,12 @@
-//! A paired pane owns the control handle. Only the dedicated voice thread
+//! The engine owns the control handle. Only the dedicated voice thread
 //! receives a snapshot, and it passes that snapshot to the client once.
 mod audio;
 
 use audio::Buffers;
-use eframe::egui::Context;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -50,7 +50,19 @@ impl Phase {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct Status {
+    peer: u64,
+    phase: &'static str,
+    direct: bool,
+    muted: bool,
+}
+
+// A stalled native process cannot leave the microphone running indefinitely.
+const HEARTBEAT_MS: u64 = 5000;
 struct Gate {
+    started: Instant,
+    refreshed_ms: AtomicU64,
     expires: i64,
     stopped: AtomicBool,
     // Odd values mute the mic. Preserve every transition, including between callbacks.
@@ -59,11 +71,17 @@ struct Gate {
 
 impl Gate {
     fn live(&self) -> bool {
+        if self.started.elapsed().as_millis() as u64
+            >= self.refreshed_ms.load(SeqCst) + HEARTBEAT_MS
+        {
+            self.stopped.store(true, SeqCst);
+        }
         !self.stopped.load(SeqCst) && !crate::engine::expired(self.expires)
     }
 }
 
 pub struct Call {
+    pub peer: u64,
     gate: Arc<Gate>,
     commands: SyncSender<Phase>,
     updates: Receiver<Phase>,
@@ -79,15 +97,16 @@ impl Drop for Call {
 pub struct Listener {
     pub peer: u64,
     pub contact: bool,
-    ctx: Context,
     gate: Arc<Gate>,
     commands: Receiver<Phase>,
     updates: SyncSender<Phase>,
 }
 
 impl Call {
-    pub fn new(ctx: Context, peer: u64, expires: i64, contact: bool) -> (Self, Listener) {
+    pub fn new(peer: u64, expires: i64, contact: bool) -> (Self, Listener) {
         let gate = Arc::new(Gate {
+            started: Instant::now(),
+            refreshed_ms: 0.into(),
             expires,
             stopped: false.into(),
             mute_epoch: 0.into(),
@@ -97,13 +116,13 @@ impl Call {
         let listener = Listener {
             peer,
             contact,
-            ctx,
             gate: gate.clone(),
             commands,
             updates,
         };
         (
             Self {
+                peer,
                 gate,
                 commands: send,
                 updates: receive,
@@ -113,7 +132,36 @@ impl Call {
         )
     }
 
-    pub fn phase(&mut self) -> Phase {
+    pub fn status(&mut self) -> Status {
+        let phase = self.phase();
+        Status {
+            peer: self.peer,
+            phase: match phase {
+                Phase::Opening => "opening",
+                Phase::Idle => "idle",
+                Phase::Dialing => "dialing",
+                Phase::Ringing => "ringing",
+                Phase::Connected { .. } => "connected",
+                Phase::Unavailable => "unavailable",
+                Phase::DeviceError => "device_error",
+            },
+            direct: matches!(phase, Phase::Connected { direct: true }),
+            muted: self.muted(),
+        }
+    }
+
+    pub fn refresh(&self) {
+        if self.gate.live() {
+            self.gate
+                .refreshed_ms
+                .store(self.gate.started.elapsed().as_millis() as u64, SeqCst);
+        }
+    }
+
+    fn phase(&mut self) -> Phase {
+        if !self.gate.live() {
+            return Phase::Unavailable;
+        }
         loop {
             match self.updates.try_recv() {
                 Ok(phase) => self.phase = phase,
@@ -129,13 +177,27 @@ impl Call {
         self.phase
     }
 
-    pub fn accept_or_dial(&mut self) {
-        if matches!(self.phase, Phase::Idle | Phase::Ringing)
-            && self.commands.try_send(self.phase).is_ok()
+    pub fn begin(&mut self, expected: Phase) -> Result<(), String> {
+        self.refresh();
+        if !matches!(expected, Phase::Idle | Phase::Ringing)
+            || self.phase() != expected
+            || self.commands.try_send(expected).is_err()
         {
-            // Expose cancellation while the setup request is still in flight.
-            self.phase = Phase::Dialing;
+            return Err("The call state changed. Check the call again.".into());
         }
+        self.phase = Phase::Dialing;
+        Ok(())
+    }
+
+    pub fn set_muted(&mut self, enabled: bool) -> Result<(), String> {
+        self.refresh();
+        if !matches!(self.phase(), Phase::Connected { .. }) {
+            return Err("No connected call.".into());
+        }
+        if enabled != self.muted() {
+            self.toggle_mute();
+        }
+        Ok(())
     }
 
     pub fn muted(&self) -> bool {
@@ -148,21 +210,12 @@ impl Call {
 }
 
 impl Listener {
-    pub fn start(
-        self,
-        origin: &str,
-        state: &str,
-        previous: Option<JoinHandle<()>>,
-    ) -> Option<JoinHandle<()>> {
+    pub fn start(self, origin: &str, state: &str) -> Option<JoinHandle<()>> {
         let open = json!({"op":"voice", "action":"open", "server":origin,
             "state":state, "peer":self.peer, "contact":self.contact});
         std::thread::Builder::new()
             .name("voice".into())
             .spawn(move || {
-                // Do not race a previous worker for this account's incoming packets.
-                if let Some(worker) = previous {
-                    let _ = worker.join();
-                }
                 if self.gate.live() {
                     let result = self.run(open, elsewire_client::voice);
                     if let Err(phase) = result {
@@ -178,7 +231,6 @@ impl Listener {
         self.updates
             .try_send(phase)
             .map_err(|_| Phase::Unavailable)?;
-        self.ctx.request_repaint();
         Ok(())
     }
 
@@ -265,7 +317,7 @@ mod tests {
 
     #[test]
     fn no_capture_from_an_unexpected_connection() {
-        let (_call, worker) = Call::new(Context::default(), 8, i64::MAX, false);
+        let (_call, worker) = Call::new(8, i64::MAX, false);
         assert_eq!(
             worker.run(json!({}), |_| json!({"phase":"connected","route":"relay"})),
             Err(Phase::Unavailable)
@@ -287,11 +339,11 @@ mod tests {
     #[test]
     fn explicit_commands_match_the_visible_call_state() {
         for (phase, expected) in [(Phase::Idle, "dial"), (Phase::Ringing, "answer")] {
-            let (mut call, worker) = Call::new(Context::default(), 1, i64::MAX, false);
-            call.accept_or_dial();
+            let (mut call, worker) = Call::new(1, i64::MAX, false);
+            assert!(call.begin(phase).is_err());
             assert!(worker.commands.try_recv().is_err());
             call.phase = phase;
-            call.accept_or_dial();
+            call.begin(phase).unwrap();
             let mut actions = Vec::new();
             let result = worker.run(json!({"action":"open"}), |cmd| {
                 actions.push(cmd["action"].as_str().unwrap().to_owned());
@@ -313,9 +365,25 @@ mod tests {
     }
 
     #[test]
-    fn closed_and_expired_panes_do_not_start_a_worker_session() {
+    fn missed_heartbeat_stops_audio_and_cannot_be_renewed() {
+        let (mut call, listener) = Call::new(1, i64::MAX, false);
+        listener.publish(Phase::Connected { direct: true }).unwrap();
+        call.set_muted(true).unwrap();
+        call.set_muted(true).unwrap();
+        let status = call.status();
+        assert!(status.muted && status.direct && status.phase == "connected");
+        drop(listener);
+        Arc::get_mut(&mut call.gate).unwrap().started -= Duration::from_millis(HEARTBEAT_MS * 2);
+        call.refresh();
+        assert!(call.gate.stopped.load(SeqCst));
+        assert_eq!(call.status().phase, "unavailable");
+        assert!(call.set_muted(false).is_err());
+    }
+
+    #[test]
+    fn closed_and_expired_calls_do_not_start_a_worker_session() {
         for expires in [1, i64::MAX] {
-            let (call, worker) = Call::new(Context::default(), 1, expires, false);
+            let (call, worker) = Call::new(1, expires, false);
             assert_eq!(worker.gate.live(), expires == i64::MAX);
             drop(call);
             assert!(

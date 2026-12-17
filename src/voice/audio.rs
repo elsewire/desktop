@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn muting_discards_buffered_input_and_leaves_playback_alone() {
-        let (call, worker) = Call::new(Default::default(), 1, i64::MAX, false);
+        let (call, worker) = Call::new(1, i64::MAX, false);
         let buffers = Buffers::default();
         buffers.input.lock().unwrap().push(123);
         buffers.output.lock().unwrap().push(456);
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn fast_unmute_discards_queued_speech_and_the_straddling_device_block() {
-        let (call, worker) = Call::new(Default::default(), 1, i64::MAX, false);
+        let (call, worker) = Call::new(1, i64::MAX, false);
         let buffers = Buffers::default();
         let record = |sample| {
             let epoch = worker.gate.mute_epoch.load(SeqCst);
