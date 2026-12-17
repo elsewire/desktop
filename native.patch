@@ -1,0 +1,1337 @@
+--- a/Telegram/SourceFiles/mainwindow.cpp
++++ b/Telegram/SourceFiles/mainwindow.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
+ #include "mainwindow.h"
+ 
+ #include "api/api_updates.h"
+@@ -162,8 +163,8 @@
+ }
+ 
+ QPixmap MainWindow::grabForSlideAnimation() {
+-	const auto body = bodyWidget();
+-	return body->size().isEmpty() ? QPixmap() : Ui::GrabWidget(body);
++	// Do not retain a snapshot of authenticated content during lock.
++	return {};
+ }
+ 
+ void MainWindow::preventOrInvoke(Fn<void()> callback) {
+@@ -278,36 +279,10 @@
+ 		Intro::EnterPoint point,
+ 		Main::Account *accountBeforeIntro,
+ 		QPixmap oldContentCache) {
+-	auto animated = (_main || _passcodeLock || _setupEmailLock);
+-
+ 	destroyLayer();
+-	auto created = object_ptr<Intro::Widget>(
+-		bodyWidget(),
+-		&controller(),
+-		&account(),
+-		point,
+-		accountBeforeIntro);
+-	created->showSettingsRequested(
+-	) | rpl::on_next([=] {
+-		showSettings();
+-	}, created->lifetime());
+-
+ 	clearWidgets();
+-	_intro = std::move(created);
+-	DragArea::SetupProxyDropArea(_intro.data(), [](const QString &localUrl) {
+-		Core::App().openLocalUrl(localUrl, {});
+-	});
+-	if (_passcodeLock || _setupEmailLock) {
+-		_intro->hide();
+-	} else {
+-		_intro->show();
+-		updateControlsGeometry();
+-		if (animated) {
+-			_intro->showAnimated(std::move(oldContentCache));
+-		} else {
+-			setInnerFocus();
+-		}
+-	}
++	Elsewire::signIn(this, bodyWidget());
++	updateControlsGeometry();
+ 	fixOrder();
+ }
+ 
+@@ -397,14 +372,9 @@
+ }
+ 
+ void MainWindow::showMainMenu() {
+-	if (_passcodeLock || _setupEmailLock) return;
+-
+-	if (isHidden()) showFromTray();
+-
+-	ensureLayerCreated();
+-	_layer->showMainMenu(
+-		object_ptr<Window::MainMenu>(body(), sessionController()),
+-		anim::type::normal);
++	if (!_passcodeLock && !_setupEmailLock) {
++		Elsewire::showControls();
++	}
+ }
+ 
+ void MainWindow::ensureLayerCreated() {
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
+ #include "dialogs/dialogs_widget.h"
+ 
+ #include "api/api_authorizations.h"
+@@ -3056,6 +3057,12 @@
+ }
+ 
+ void Widget::submit() {
++	const auto name = _search->getLastText().trimmed();
++	if (!_searchState.inChat && name.startsWith('@') && name.size() > 1) {
++		Elsewire::lookup(name.mid(1));
++		cancelSearch({ .jumpBackToSearchedChat = false });
++		return;
++	}
+ 	if (suggestionsCoverList()) {
+ 		_suggestions->chooseRow();
+ 		return;
+--- a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "history/view/media/history_view_media.h"
+ #include "dialogs/dialogs_inner_widget.h"
+ 
+ #include "api/api_chat_filters.h"
+@@ -5471,7 +5472,7 @@
+ 	_empty.create(this, std::move(full), st::dialogsEmptyLabel);
+ 	_empty->overrideLinkClickHandler([=] {
+ 		if (_emptyState == EmptyState::NoContacts) {
+-			_controller->showAddContact();
++			_controller->searchMessages(u"@"_q, {});
+ 		} else if (_emptyState == EmptyState::EmptyFolder) {
+ 			editOpenedFilter();
+ 		} else if (_emptyState == EmptyState::EmptyForum) {
+@@ -5505,7 +5506,7 @@
+ 		_emptyList->add(
+ 			object_ptr<Ui::FlatLabel>(
+ 				_emptyList,
+-				tr::lng_no_conversations(),
++				rpl::single(u"Enter @username in Search and press Enter."_q),
+ 				st::dialogEmptyButtonLabel),
+ 			style::al_top);
+ 		if (_state == WidgetState::Default) {
+@@ -5513,11 +5514,11 @@
+ 		}
+ 		_emptyButton.create(
+ 			this,
+-			tr::lng_no_conversations_button(),
++			rpl::single(u"Find by username"_q),
+ 			st::dialogEmptyButton);
+ 		_emptyButton->setVisible(isListVisible);
+ 		_emptyButton->setClickedCallback([=, window = _controller] {
+-			window->show(PrepareContactsBox(window));
++			window->searchMessages(u"@"_q, {});
+ 		});
+ 		geometryValue() | rpl::on_next([=](const QRect &r) {
+ 			const auto top = r.height()
+--- a/Telegram/SourceFiles/history/history.cpp
++++ b/Telegram/SourceFiles/history/history.cpp
+@@ -5,6 +5,8 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
++#include "history/view/media/history_view_media.h"
+ #include "history/history.h"
+ 
+ #include "api/api_ai_compose_styles.h"
+@@ -3482,6 +3484,10 @@
+ }
+ 
+ bool History::shouldBeInChatList() const {
++	// A resolved account is a valid dialog before its first message.
++	if (folderKnown() && Elsewire::projected(peer->id.value)) {
++		return true;
++	}
+ 	if (peer->migrateTo() || !folderKnown()) {
+ 		return false;
+ 	} else if (const auto community = peer->asChannel()
+--- a/Telegram/SourceFiles/history/history_item.cpp
++++ b/Telegram/SourceFiles/history/history_item.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
+ #include "history/history_item.h"
+ 
+ #include "api/api_premium.h"
+@@ -3461,6 +3462,9 @@
+ }
+ 
+ bool HistoryItem::allowsEdit(TimeId now) const {
++	if (Elsewire::projected(history()->peer->id.value)) {
++		return false;
++	}
+ 	const auto richPageSource = Get<HistoryMessageRichPageSource>();
+ 	const auto richPage = BestRichPage(richPageSource);
+ 	return !isService()
+@@ -3541,6 +3545,9 @@
+ }
+ 
+ bool HistoryItem::canDelete() const {
++	if (Elsewire::projected(history()->peer->id.value)) {
++		return false;
++	}
+ 	if (isSponsored()) {
+ 		return false;
+ 	} else if (isEphemeral()) {
+@@ -4507,7 +4514,8 @@
+ }
+ 
+ void HistoryItem::updateDate(TimeId newDate) {
+-	if (canUpdateDate() && _date != newDate) {
++	if ((canUpdateDate() || Elsewire::projected(history()->peer->id.value))
++			&& _date != newDate) {
+ 		_date = newDate;
+ 		_history->owner().requestItemViewRefresh(this);
+ 	}
+@@ -4644,6 +4652,9 @@
+ }
+ 
+ bool HistoryItem::needCheck() const {
++	if (Elsewire::projected(history()->peer->id.value)) {
++		return false;
++	}
+ 	return (out() && !isEmpty())
+ 		|| (!isRegular() && _history->peer->isSelf());
+ }
+@@ -4912,6 +4923,9 @@
+ }
+ 
+ bool HistoryItem::showNotification() const {
++	if (Elsewire::projected(history()->peer->id.value)) {
++		return false;
++	}
+ 	const auto channel = _history->peer->asChannel();
+ 	if (channel && !channel->amIn()) {
+ 		return false;
+--- a/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
+ #include "history/view/history_view_bottom_info.h"
+ 
+ #include "base/unixtime.h"
+@@ -696,7 +697,9 @@
+ 	auto result = BottomInfo::Data();
+ 	result.date = message->dateTime();
+ 	result.effectId = item->effectId();
+-	if (message->hasOutLayout()) {
++	// A local projection has no Telegram read-check state.
++	result.author = Elsewire::delivery(item);
++	if (result.author.isEmpty() && message->hasOutLayout()) {
+ 		result.flags |= Flag::OutLayout;
+ 	}
+ 	if (message->context() == Context::Replies) {
+--- a/Telegram/SourceFiles/history/view/history_view_top_bar_widget.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_top_bar_widget.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
+ #include "history/view/history_view_top_bar_widget.h"
+ 
+ #include "api/api_chat_participants.h"
+@@ -151,15 +152,9 @@
+ 	_delete->setClickedCallback([=] { _deleteSelection.fire({}); });
+ 	_delete->setWidthChangedCallback([=] { updateControlsGeometry(); });
+ 	_clear->setClickedCallback([=] { _clearSelection.fire({}); });
+-	_call->setClickedCallback([=] { call({}); });
+-	_call->setAcceptBoth(true, true);
+-	_call->addClickHandler([=](Qt::MouseButton button) {
+-		if (button == Qt::RightButton) {
+-			showCallMenu();
+-		}
+-	});
++	_call->setClickedCallback([] { Elsewire::showControls(); });
+ 	_groupCall->setClickedCallback([=] { groupCall(); });
+-	_menuToggle->addClickHandler([=](auto) { showPeerMenu(); });
++	_menuToggle->addClickHandler([](auto) { Elsewire::showControls(); });
+ 	_menuToggle->setAcceptBoth(true, true);
+ 	_infoToggle->setClickedCallback([=] { toggleInfoSection(); });
+ 	_back->setAcceptBoth();
+@@ -1956,8 +1951,7 @@
+ 			text = QString::fromUtf8("\xe2\x9a\xa0\xef\xb8\x8f check info");
+ 			titlePeerTextOnline = false;
+ 		} else {
+-			text = Data::OnlineText(user, now);
+-			titlePeerTextOnline = Data::OnlineTextActive(user, now);
++			text = Elsewire::channelName(peer->id.value);
+ 		}
+ 	} else if (const auto chat = peer->asChat()) {
+ 		if (!chat->amIn()) {
+--- a/Telegram/SourceFiles/history/history_widget.cpp
++++ b/Telegram/SourceFiles/history/history_widget.cpp
+@@ -5,6 +5,7 @@
+ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
++#include "elsewire/bridge.h"
+ #include "history/history_widget.h"
+ 
+ #include "api/api_bot.h"
+@@ -254,6 +255,16 @@
+ 	| Qt::ControlModifier;
+ const auto kPsaAboutPrefix = "cloud_lng_about_psa_";
+ 
++[[nodiscard]] bool RejectUnsupportedSend(
++		PeerData *peer,
++		not_null<Window::SessionController*> controller) {
++	if (!peer || !Elsewire::projected(peer->id.value)) {
++		return false;
++	}
++	controller->showToast(u"Only plain text is supported."_q);
++	return true;
++}
++
+ [[nodiscard]] rpl::producer<PeerData*> ActivePeerValue(
+ 		not_null<Window::SessionController*> controller) {
+ 	return controller->activeChatValue(
+@@ -476,13 +487,6 @@
+ 		updateField();
+ 	}, lifetime());
+ 
+-	setupSendMenu(_send.get(), [=](SendMenu::Action action, SendMenu::Details) {
+-		if (action.type == SendMenu::ActionType::Send) {
+-			send(action.options);
+-		} else {
+-			sendScheduled(action.options);
+-		}
+-	});
+ 	_unblock->addClickHandler([=] { unblockUser(); });
+ 	_botStart->addClickHandler([=] { sendBotStartCommand(); });
+ 	_joinChannel->addClickHandler([=] { joinChannel(); });
+@@ -657,36 +661,16 @@
+ 	_field->setMimeDataHook(WrappedMessageFieldMimeHook([=](
+ 			not_null<const QMimeData*> data,
+ 			Ui::InputField::MimeAction action) {
+-		const auto pasteResult = Ui::CheckLargeTextPaste(
+-			&session(),
+-			_field,
+-			data);
+-		if (pasteResult.exceeds) {
+-			if (action == Ui::InputField::MimeAction::Check) {
+-				return true;
+-			}
+-			const auto text = _field->getTextWithTags();
+-			const auto cursor = _field->textCursor();
+-			sendTextAsFile(
+-				pasteResult.resultingText,
+-				text,
+-				cursor.position(),
+-				cursor.anchor());
+-			return true;
+-		}
+-		if (action == Ui::InputField::MimeAction::Check) {
+-			return canSendFiles(data);
+-		} else if (action == Ui::InputField::MimeAction::Insert) {
+-			if (confirmSendingFiles(
+-					data,
+-					std::nullopt,
+-					Core::ReadMimeText(data))) {
+-				return true;
+-			}
+-			offerRichPaste(data);
++		// Consume attachments here, before the stock paste path can create
++		// a media preview or offer to turn a long message into a file.
++		const auto urls = Core::ReadMimeUrls(data);
++		if (!data->hasImage() && !ranges::any_of(urls, &QUrl::isLocalFile)) {
+ 			return false;
+ 		}
+-		Unexpected("action in MimeData hook.");
++		if (action == Ui::InputField::MimeAction::Insert) {
++			controller->showToast(u"Only plain text is supported."_q);
++		}
++		return true;
+ 	}, _field));
+ 
+ 	updateFieldSubmitSettings();
+@@ -730,7 +714,7 @@
+ 	_attachDragAreas = DragArea::SetupDragAreaToContainer(
+ 		this,
+ 		crl::guard(this, [=](not_null<const QMimeData*> d) {
+-			if (!_peer || isRecording()) {
++			if (!_peer || Elsewire::projected(_peer->id.value) || isRecording()) {
+ 				return false;
+ 			}
+ 			const auto topic = resolveReplyToTopic();
+@@ -2711,11 +2695,7 @@
+ }
+ 
+ void HistoryWidget::saveCloudDraft() {
+-	if (bypassNormalDraftHandling()) {
+-		_saveCloudDraftTimer.cancel();
+-		return;
+-	}
+-	controller()->session().api().saveCurrentDraftToCloud();
++	_saveCloudDraftTimer.cancel();
+ }
+ 
+ void HistoryWidget::writeDraftTexts() {
+@@ -3384,6 +3364,7 @@
+ 		PeerId peerId,
+ 		MsgId showAtMsgId,
+ 		const Window::SectionShow &params) {
++	Elsewire::activate(peerId.value);
+ 	_pinnedClickedId = FullMsgId();
+ 	_minPinnedId = std::nullopt;
+ 	_showAtMsgParams = {};
+@@ -4622,10 +4603,8 @@
+ 		}
+ 		if (_replaceMedia) {
+ 			_replaceMedia->show();
+-			_attachToggle->hide();
+-		} else {
+-			_attachToggle->show();
+-		}
++		}
++		_attachToggle->hide();
+ 		if (_botMenu) {
+ 			_botMenu->show();
+ 		}
+@@ -6036,6 +6015,9 @@
+ }
+ 
+ void HistoryWidget::sendVoice(const VoiceToSend &data) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return;
++	}
+ 	if (!canWriteMessage()
+ 		|| data.bytes.isEmpty()
+ 		|| !_history
+@@ -6071,40 +6053,34 @@
+ }
+ 
+ void HistoryWidget::send(Api::SendOptions options, bool withAiStyle) {
+-	if (!_history || (withAiStyle && _aiRewrite->cancelActive())) {
+-		return;
+-	} else if (_editMsgId) {
+-		saveEditMessage({});
+-		return;
+-	} else if (const auto page = shownRichMessage()) {
+-		sendRichDraft(page, options);
+-		return;
+-	}
+-	if (!options.scheduled) {
+-		auto action = Api::SendAction(_history, options);
+-		action.replyTo = replyTo();
+-		auto message = Api::MessageToSend(std::move(action));
+-		message.textWithTags = _field->getTextWithAppliedMarkdown();
+-		if (!session().ephemeralMessages().wouldSend(message)
+-			&& showSlowmodeError()) {
+-			return;
+-		}
+-	}
+-	if (_voiceRecordBar->isListenState()) {
+-		_voiceRecordBar->requestToSendWithOptions(options);
+-		return;
+-	}
+-
+-	options.fromStickerSet = ChatHelpers::HasEmojiFromPack(_field.data());
+-	if (withAiStyle && interceptSendWithAiStyle(options)) {
+-		return;
+-	}
+-	sendTextWithTags(
+-		_field->getTextWithAppliedMarkdown(),
+-		true,
+-		options,
+-		nullptr,
+-		true);
++	if (!_history || !_peer) {
++		return;
++	}
++	if (!Elsewire::projected(_peer->id.value)) {
++		controller()->showToast(u"Open an Elsewire conversation to send text."_q);
++		return;
++	}
++	if (options.scheduled || _editMsgId || shownRichMessage()
++		|| replyTo().messageId || readyToForward()) {
++		controller()->showToast(u"Only plain text is supported."_q);
++		return;
++	}
++	const auto peer = _peer->id;
++	const auto text = _field->getLastText();
++	Elsewire::send(peer.value, text, crl::guard(this, [=] {
++		// The vault, not the pipe, acknowledges the send. A delayed response
++		// must never clear newer text or the draft of a different recipient.
++		const auto history = session().data().history(peer);
++		const auto draft = history->localDraft({}, {});
++		if (draft && draft->textWithTags.text == text) {
++			history->clearLocalDraft({}, {});
++		}
++		if (_peer && _peer->id == peer && _field->getLastText() == text) {
++			clearFieldText();
++			saveDraftWithTextNow();
++			setInnerFocus();
++		}
++	}));
+ }
+ 
+ void HistoryWidget::sendRichDraft(
+@@ -6231,6 +6207,9 @@
+ 		Api::SendOptions options,
+ 		Fn<void()> done,
+ 		bool fromField) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return;
++	}
+ 	if (!options.scheduled) {
+ 		_cornerButtons.clearReplyReturns();
+ 	}
+@@ -6391,32 +6370,11 @@
+ }
+ 
+ auto HistoryWidget::computeSendButtonType() const {
+-	using Type = Ui::SendButton::Type;
+-
+-	if (_editMsgId) {
+-		return Type::Save;
+-	} else if (_isInlineBot) {
+-		return Type::Cancel;
+-	} else if (showRecordButton()) {
+-		const auto both = Webrtc::RecordAvailability::VideoAndAudio;
+-		const auto video = Core::App().settings().recordVideoMessages();
+-		return (video
+-			&& _recordAvailability == both
+-			&& !_voiceRecordBar->recordTextOnly())
+-			? Type::Round
+-			: Type::Record;
+-	}
+-	return Type::Send;
++	return Ui::SendButton::Type::Send;
+ }
+ 
+ bool HistoryWidget::canSendAiComposeDirect() const {
+-	using Type = Ui::SendButton::Type;
+-	return _history
+-		&& _peer
+-		&& (computeSendButtonType() == Type::Send)
+-		&& !_peer->slowmodeSecondsLeft()
+-		&& !(_peer->slowmodeApplied() && _history->latestSendingMessage())
+-		&& !_peer->starsPerMessageChecked();
++	return false;
+ }
+ 
+ SendMenu::Details HistoryWidget::sendButtonMenuDetails() const {
+@@ -6729,6 +6687,9 @@
+ 
+ void HistoryWidget::chooseAttach(
+ 		std::optional<bool> overrideSendImagesAsPhotos) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return;
++	}
+ 	if (_editMsgId) {
+ 		if (_replaceMedia) {
+ 			startMediaReplace();
+@@ -7170,13 +7131,7 @@
+ }
+ 
+ bool HistoryWidget::showRecordButton() const {
+-	return (_recordAvailability != Webrtc::RecordAvailability::None)
+-		&& !_voiceRecordBar->isListenState()
+-		&& !_voiceRecordBar->isRecordingByAnotherBar()
+-		&& !hasSendableContent()
+-		&& !_previewDrawPreview
+-		&& (_replyTo || !readyToForward())
+-		&& !_editMsgId;
++	return false;
+ }
+ 
+ bool HistoryWidget::showInlineBotCancel() const {
+@@ -7692,9 +7647,7 @@
+ }
+ 
+ bool HistoryWidget::hasEnoughLinesForAi() const {
+-	return _history
+-		&& !_voiceRecordBar->isActive()
+-		&& Ui::HasEnoughLinesForAi(&session(), _field);
++	return false;
+ }
+ 
+ bool HistoryWidget::hasEnoughLinesForExpand() const {
+@@ -7728,17 +7681,7 @@
+ }
+ 
+ bool HistoryWidget::canShowRichEditor() const {
+-	return _history
+-		&& _send->isVisible()
+-		&& _field->isVisible()
+-		&& !_voiceRecordBar->isActive()
+-		&& (editingMessage() || _canSendTexts)
+-		&& (!textExceedsMaxSize() || editingMessage())
+-		&& !(_editMsgId
+-			&& _replyEditMsg
+-			&& _replyEditMsg->media()
+-			&& !_replyEditMsg->media()->webpage())
+-		&& Iv::Editor::CanAuthorRichMessages(&session());
++	return false;
+ }
+ 
+ void HistoryWidget::updateExpandButtonVisibility() {
+@@ -7822,20 +7765,7 @@
+ }
+ 
+ void HistoryWidget::updateSendAsFileVisibility() {
+-	const auto hidden = !textExceedsMaxSize()
+-		|| _send->isHidden()
+-		|| _field->isHidden()
+-		|| editingMessage();
+-	if (_sendAsFile->isHidden() == hidden) {
+-		return;
+-	}
+-	_sendAsFile->setVisible(!hidden);
+-	if (!hidden) {
+-		updateSendAsFileGeometry();
+-	}
+-	if (_sendAsFileTooltipManager) {
+-		_sendAsFileTooltipManager->updateVisibility(!hidden);
+-	}
++	_sendAsFile->hide();
+ }
+ 
+ void HistoryWidget::updateSendAsFileGeometry() {
+@@ -7876,7 +7806,9 @@
+ 		_replaceMedia->moveToLeft(left, buttonsBottom);
+ 	}
+ 	_attachToggle->moveToLeft(left, buttonsBottom);
+-	left += _attachToggle->width();
++	if (_replaceMedia) {
++		left += _attachToggle->width();
++	}
+ 	if (_sendAs) {
+ 		_sendAs->moveToLeft(left, buttonsBottom);
+ 		left += _sendAs->width();
+@@ -7957,7 +7889,7 @@
+ void HistoryWidget::updateFieldSize() {
+ 	const auto kbShowShown = _history && !_kbShown && _keyboard->hasMarkup();
+ 	auto fieldWidth = width()
+-		- _attachToggle->width()
++		- (_replaceMedia ? _attachToggle->width() : 0)
+ 		- st::historySendRight
+ 		- _send->width()
+ 		- _tabbedSelectorToggle->width();
+@@ -8249,6 +8181,9 @@
+ bool HistoryWidget::confirmSendingFiles(
+ 		const QStringList &files,
+ 		const QString &insertTextOnCancel) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return false;
++	}
+ 	const auto premium = controller()->session().user()->isPremium();
+ 	return confirmSendingFiles(
+ 		Storage::PrepareMediaList(files, st::sendMediaPreviewSize, premium),
+@@ -8258,6 +8193,9 @@
+ bool HistoryWidget::confirmSendingFiles(
+ 		Ui::PreparedList &&list,
+ 		const QString &insertTextOnCancel) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return false;
++	}
+ 	if (_editMsgId) {
+ 		if (_canReplaceMedia || _canAddMedia) {
+ 			EditCaptionBox::StartMediaReplace(
+@@ -8396,6 +8334,9 @@
+ 		not_null<const QMimeData*> data,
+ 		std::optional<bool> overrideSendImagesAsPhotos,
+ 		const QString &insertTextOnCancel) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return false;
++	}
+ 	if (!canWriteMessage()) {
+ 		if (_composeSearch) {
+ 			_composeSearch->hideAnimated();
+@@ -9872,6 +9813,9 @@
+ }
+ 
+ void HistoryWidget::sendInlineResult(InlineBots::ResultSelected result) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return;
++	}
+ 	if (!_peer || !_canSendMessages) {
+ 		return;
+ 	} else if (showSlowmodeError()) {
+@@ -10535,6 +10479,9 @@
+ 		not_null<DocumentData*> document,
+ 		Api::MessageToSend messageToSend,
+ 		std::optional<MsgId> localId) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return false;
++	}
+ 	const auto ephemeralReply = session().ephemeralMessages()
+ 		.isEphemeralBotReply(messageToSend.action.replyTo.messageId);
+ 	const auto error = (_peer && !ephemeralReply)
+@@ -10586,6 +10533,9 @@
+ bool HistoryWidget::sendExistingPhoto(
+ 		not_null<PhotoData*> photo,
+ 		Api::SendOptions options) {
++	if (RejectUnsupportedSend(_peer, controller())) {
++		return false;
++	}
+ 	const auto ephemeralReply = session().ephemeralMessages()
+ 		.isEphemeralBotReply(replyTo().messageId);
+ 	const auto error = (_peer && !ephemeralReply)
+--- a/Telegram/SourceFiles/storage/storage_account.cpp
++++ b/Telegram/SourceFiles/storage/storage_account.cpp
+@@ -607,15 +607,7 @@
+ 			_legacyBackgroundKeyNight);
+ 	}
+ 
+-	auto stored = readSessionSettings();
+-	readMtpData();
+-
+-	DEBUG_LOG(("selfSerialized set: %1").arg(selfSerialized.size()));
+-	_owner->setSessionFromStorage(
+-		std::move(stored),
+-		std::move(selfSerialized),
+-		_oldMapVersion);
+-
++	// Only the Elsewire vault can restore a session.
+ 	LOG(("Map read time: %1").arg(crl::now() - ms));
+ 
+ 	return ReadMapResult::Success;
+@@ -1202,43 +1194,11 @@
+ }
+ 
+ void Account::writeMtpData() {
+-	Expects(_localKey != nullptr);
+-
+-	const auto serialized = _owner->serializeMtpAuthorization();
+-	const auto size = sizeof(quint32) + Serialize::bytearraySize(serialized);
+-
+-	FileWriteDescriptor mtp(ToFilePart(_dataNameKey), BaseGlobalPath());
+-	EncryptedDescriptor data(size);
+-	data.stream << quint32(dbiMtpAuthorization) << serialized;
+-	mtp.writeEncrypted(data, _localKey);
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::readMtpData() {
+-	auto context = prepareReadSettingsContext();
+-
+-	FileReadDescriptor mtp;
+-	if (!ReadEncryptedFile(mtp, ToFilePart(_dataNameKey), BaseGlobalPath(), _localKey)) {
+-		if (_localKey) {
+-			Local::readOldMtpData(true, context);
+-			applyReadContext(std::move(context));
+-			writeMtpData();
+-		}
+-		return;
+-	}
+-
+-	LOG(("App Info: reading encrypted mtp data..."));
+-	while (!mtp.stream.atEnd()) {
+-		quint32 blockId;
+-		mtp.stream >> blockId;
+-		if (!CheckStreamStatus(mtp.stream)) {
+-			return writeMtpData();
+-		}
+-
+-		if (!ReadSetting(blockId, mtp.stream, mtp.version, context)) {
+-			return writeMtpData();
+-		}
+-	}
+-	applyReadContext(std::move(context));
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::writeMtpConfig() {
+@@ -1351,159 +1311,11 @@
+ }
+ 
+ void Account::writeDrafts(not_null<History*> history) {
+-	const auto peerId = history->peer->id;
+-	const auto &map = history->draftsMap();
+-	const auto supportMode = history->session().supportMode();
+-	const auto sourcesIt = _draftSources.find(history);
+-	const auto &sources = (sourcesIt != _draftSources.end())
+-		? sourcesIt->second
+-		: EmptyMessageDraftSources();
+-	auto count = 0;
+-	EnumerateDrafts(
+-		map,
+-		supportMode,
+-		sources,
+-		[&](auto&&...) { ++count; });
+-	if (!count) {
+-		auto i = _draftsMap.find(peerId);
+-		if (i != _draftsMap.cend()) {
+-			ClearKey(i->second, _basePath);
+-			_draftsMap.erase(i);
+-			writeMapDelayed();
+-		}
+-
+-		_draftsNotReadMap.remove(peerId);
+-		return;
+-	}
+-
+-	auto i = _draftsMap.find(peerId);
+-	if (i == _draftsMap.cend()) {
+-		i = _draftsMap.emplace(peerId, GenerateKey(_basePath)).first;
+-		writeMapQueued();
+-	}
+-
+-	auto size = int(sizeof(quint64) * 2 + sizeof(quint32));
+-	const auto sizeCallback = [&](
+-			auto&&, // key
+-			const FullReplyTo &reply,
+-			SuggestOptions suggest,
+-			const TextWithTags &text,
+-			const Data::WebPageDraft &webpage,
+-			auto&&) { // cursor
+-		size += sizeof(qint64) // key
+-			+ Serialize::stringSize(text.text)
+-			+ TextUtilities::SerializeTagsSize(text.tags)
+-			+ sizeof(qint64) + sizeof(qint64) // messageId
+-			+ (sizeof(quint64) * 2) // suggest
+-			+ Serialize::stringSize(webpage.url)
+-			+ sizeof(qint32) // webpage.forceLargeMedia
+-			+ sizeof(qint32) // webpage.forceSmallMedia
+-			+ sizeof(qint32) // webpage.invert
+-			+ sizeof(qint32) // webpage.manual
+-			+ sizeof(qint32); // webpage.removed
+-	};
+-	EnumerateDrafts(
+-		map,
+-		supportMode,
+-		sources,
+-		sizeCallback);
+-
+-	EncryptedDescriptor data(size);
+-	data.stream
+-		<< quint64(kDraftsTag2)
+-		<< SerializePeerId(peerId)
+-		<< quint32(count);
+-
+-	const auto writeCallback = [&](
+-			const Data::DraftKey &key,
+-			const FullReplyTo &reply,
+-			SuggestOptions suggest,
+-			const TextWithTags &text,
+-			const Data::WebPageDraft &webpage,
+-			auto&&) { // cursor
+-		const auto serialized = SerializeSuggest(suggest);
+-		data.stream
+-			<< key.serialize()
+-			<< text.text
+-			<< TextUtilities::SerializeTags(text.tags)
+-			<< qint64(reply.messageId.peer.value)
+-			<< qint64(reply.messageId.msg.bare)
+-			<< serialized.first
+-			<< serialized.second
+-			<< webpage.url
+-			<< qint32(webpage.forceLargeMedia ? 1 : 0)
+-			<< qint32(webpage.forceSmallMedia ? 1 : 0)
+-			<< qint32(webpage.invert ? 1 : 0)
+-			<< qint32(webpage.manual ? 1 : 0)
+-			<< qint32(webpage.removed ? 1 : 0);
+-	};
+-	EnumerateDrafts(
+-		map,
+-		supportMode,
+-		sources,
+-		writeCallback);
+-
+-	FileWriteDescriptor file(i->second, _basePath);
+-	file.writeEncrypted(data, _localKey);
+-
+-	_draftsNotReadMap.remove(peerId);
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::writeDraftCursors(not_null<History*> history) {
+-	const auto peerId = history->peer->id;
+-	const auto &map = history->draftsMap();
+-	const auto supportMode = history->session().supportMode();
+-	const auto sourcesIt = _draftSources.find(history);
+-	const auto &sources = (sourcesIt != _draftSources.end())
+-		? sourcesIt->second
+-		: EmptyMessageDraftSources();
+-	auto count = 0;
+-	EnumerateDrafts(
+-		map,
+-		supportMode,
+-		sources,
+-		[&](auto&&...) { ++count; });
+-	if (!count) {
+-		clearDraftCursors(peerId);
+-		return;
+-	}
+-	auto i = _draftCursorsMap.find(peerId);
+-	if (i == _draftCursorsMap.cend()) {
+-		i = _draftCursorsMap.emplace(peerId, GenerateKey(_basePath)).first;
+-		writeMapQueued();
+-	}
+-
+-	auto size = int(sizeof(quint64) * 2
+-		+ sizeof(quint32)
+-		+ (sizeof(qint64) + sizeof(qint32) * 3) * count);
+-
+-	EncryptedDescriptor data(size);
+-	data.stream
+-		<< quint64(kMultiDraftCursorsTag)
+-		<< SerializePeerId(peerId)
+-		<< quint32(count);
+-
+-	const auto writeCallback = [&](
+-			const Data::DraftKey &key,
+-			auto&&, // reply
+-			auto&&, // suggest
+-			auto&&, // text
+-			auto&&, // webpage
+-			const MessageCursor &cursor) { // cursor
+-		data.stream
+-			<< key.serialize()
+-			<< qint32(cursor.position)
+-			<< qint32(cursor.anchor)
+-			<< qint32(cursor.scroll);
+-	};
+-	EnumerateDrafts(
+-		map,
+-		supportMode,
+-		sources,
+-		writeCallback);
+-
+-	FileWriteDescriptor file(i->second, _basePath);
+-	file.writeEncrypted(data, _localKey);
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::clearDraftCursors(PeerId peerId) {
+@@ -1600,144 +1412,7 @@
+ }
+ 
+ void Account::readDraftsWithCursors(not_null<History*> history) {
+-	const auto guard = gsl::finally([&] {
+-		if (const auto migrated = history->migrateFrom()) {
+-			readDraftsWithCursors(migrated);
+-			migrated->clearLocalEditDraft(MsgId(), PeerId());
+-			history->takeLocalDraft(migrated);
+-		}
+-	});
+-
+-	PeerId peerId = history->peer->id;
+-	if (!_draftsNotReadMap.remove(peerId)) {
+-		clearDraftCursors(peerId);
+-		return;
+-	}
+-
+-	const auto j = _draftsMap.find(peerId);
+-	if (j == _draftsMap.cend()) {
+-		clearDraftCursors(peerId);
+-		return;
+-	}
+-	FileReadDescriptor draft;
+-	if (!ReadEncryptedFile(draft, j->second, _basePath, _localKey)) {
+-		ClearKey(j->second, _basePath);
+-		_draftsMap.erase(j);
+-		clearDraftCursors(peerId);
+-		return;
+-	}
+-
+-	quint64 tag = 0;
+-	draft.stream >> tag;
+-	if (tag != kRichDraftsTag
+-		&& tag != kDraftsTag2
+-		&& tag != kMultiDraftTag
+-		&& tag != kMultiDraftTagOld) {
+-		readDraftsWithCursorsLegacy(history, draft, tag);
+-		return;
+-	}
+-	quint32 count = 0;
+-	quint64 draftPeerSerialized = 0;
+-	draft.stream >> draftPeerSerialized >> count;
+-	const auto draftPeer = DeserializePeerId(draftPeerSerialized);
+-	if (!count || count > 1000 || draftPeer != peerId) {
+-		ClearKey(j->second, _basePath);
+-		_draftsMap.erase(j);
+-		clearDraftCursors(peerId);
+-		return;
+-	}
+-	auto map = Data::HistoryDrafts();
+-	const auto keysOld = (tag == kMultiDraftTagOld);
+-	const auto withSuggest = (tag == kDraftsTag2);
+-	const auto rich = (tag == kRichDraftsTag) || withSuggest;
+-	for (auto i = 0; i != count; ++i) {
+-		TextWithTags text;
+-		QByteArray textTagsSerialized;
+-		qint64 keyValue = 0;
+-		qint64 messageIdPeer = 0, messageIdMsg = 0;
+-		std::pair<quint64, quint64> suggestSerialized;
+-		qint32 keyValueOld = 0;
+-		QString webpageUrl;
+-		qint32 webpageForceLargeMedia = 0;
+-		qint32 webpageForceSmallMedia = 0;
+-		qint32 webpageInvert = 0;
+-		qint32 webpageManual = 0;
+-		qint32 webpageRemoved = 0;
+-		if (keysOld) {
+-			draft.stream >> keyValueOld;
+-		} else {
+-			draft.stream >> keyValue;
+-		}
+-		if (!rich) {
+-			qint32 uncheckedPreviewState = 0;
+-			draft.stream
+-				>> text.text
+-				>> textTagsSerialized
+-				>> messageIdMsg
+-				>> uncheckedPreviewState;
+-			enum class PreviewState : char {
+-				Allowed,
+-				Cancelled,
+-				EmptyOnEdit,
+-			};
+-			if (uncheckedPreviewState == int(PreviewState::Cancelled)) {
+-				webpageRemoved = 1;
+-			}
+-			messageIdPeer = peerId.value;
+-		} else {
+-			draft.stream
+-				>> text.text
+-				>> textTagsSerialized
+-				>> messageIdPeer
+-				>> messageIdMsg;
+-			if (withSuggest) {
+-				draft.stream
+-					>> suggestSerialized.first
+-					>> suggestSerialized.second;
+-			}
+-			draft.stream
+-				>> webpageUrl
+-				>> webpageForceLargeMedia
+-				>> webpageForceSmallMedia
+-				>> webpageInvert
+-				>> webpageManual
+-				>> webpageRemoved;
+-		}
+-		text.tags = TextUtilities::DeserializeTags(
+-			textTagsSerialized,
+-			text.text.size());
+-		const auto key = keysOld
+-			? Data::DraftKey::FromSerializedOld(keyValueOld)
+-			: Data::DraftKey::FromSerialized(keyValue);
+-		if (key && !key.isCloud()) {
+-			map.emplace(key, std::make_unique<Data::Draft>(
+-				text,
+-				FullReplyTo{
+-					.messageId = FullMsgId(
+-						PeerId(messageIdPeer),
+-						MsgId(messageIdMsg)),
+-					.topicRootId = key.topicRootId(),
+-				},
+-				DeserializeSuggest(suggestSerialized),
+-				MessageCursor(),
+-				Data::WebPageDraft{
+-					.url = webpageUrl,
+-					.forceLargeMedia = (webpageForceLargeMedia == 1),
+-					.forceSmallMedia = (webpageForceSmallMedia == 1),
+-					.invert = (webpageInvert == 1),
+-					.manual = (webpageManual == 1),
+-					.removed = (webpageRemoved == 1),
+-				}));
+-		}
+-	}
+-	if (draft.stream.status() != QDataStream::Ok) {
+-		ClearKey(j->second, _basePath);
+-		_draftsMap.erase(j);
+-		clearDraftCursors(peerId);
+-		return;
+-	}
+-	readDraftCursors(peerId, map);
+-	history->setDraftsMap(std::move(map));
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::readDraftsWithCursorsLegacy(
+@@ -2833,56 +2508,7 @@
+ }
+ 
+ void Account::writeRecentHashtagsAndBots() {
+-	const auto &write = cRecentWriteHashtags();
+-	const auto &search = cRecentSearchHashtags();
+-	const auto &bots = _owner->session().recentInlineBots().list();
+-
+-	if (write.isEmpty() && search.isEmpty() && bots.empty()) {
+-		readRecentHashtagsAndBots();
+-	}
+-	if (write.isEmpty() && search.isEmpty() && bots.empty()) {
+-		if (_recentHashtagsAndBotsKey) {
+-			ClearKey(_recentHashtagsAndBotsKey, _basePath);
+-			_recentHashtagsAndBotsKey = 0;
+-			writeMapDelayed();
+-		}
+-		return;
+-	}
+-	if (!_recentHashtagsAndBotsKey) {
+-		_recentHashtagsAndBotsKey = GenerateKey(_basePath);
+-		writeMapQueued();
+-	}
+-	quint32 size = sizeof(quint32) * 3, writeCnt = 0, searchCnt = 0, botsCnt = bots.size();
+-	for (auto i = write.cbegin(), e = write.cend(); i != e; ++i) {
+-		if (!i->first.isEmpty()) {
+-			size += Serialize::stringSize(i->first) + sizeof(quint16);
+-			++writeCnt;
+-		}
+-	}
+-	for (auto i = search.cbegin(), e = search.cend(); i != e; ++i) {
+-		if (!i->first.isEmpty()) {
+-			size += Serialize::stringSize(i->first) + sizeof(quint16);
+-			++searchCnt;
+-		}
+-	}
+-	for (auto i = bots.cbegin(), e = bots.cend(); i != e; ++i) {
+-		size += Serialize::peerSize(*i);
+-	}
+-
+-	EncryptedDescriptor data(size);
+-	data.stream << quint32(writeCnt) << quint32(searchCnt);
+-	for (auto i = write.cbegin(), e = write.cend(); i != e; ++i) {
+-		if (!i->first.isEmpty()) data.stream << i->first << quint16(i->second);
+-	}
+-	for (auto i = search.cbegin(), e = search.cend(); i != e; ++i) {
+-		if (!i->first.isEmpty()) data.stream << i->first << quint16(i->second);
+-	}
+-	data.stream << quint32(botsCnt);
+-	for (auto i = bots.cbegin(), e = bots.cend(); i != e; ++i) {
+-		Serialize::writePeer(data.stream, *i);
+-	}
+-	FileWriteDescriptor file(_recentHashtagsAndBotsKey, _basePath);
+-	file.writeEncrypted(data, _localKey);
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::readRecentHashtagsAndBots() {
+@@ -3253,11 +2879,7 @@
+ }
+ 
+ void Account::writeSearchSuggestionsDelayed() {
+-	Expects(_owner->sessionExists());
+-
+-	if (!_writeSearchSuggestionsTimer.isActive()) {
+-		_writeSearchSuggestionsTimer.callOnce(kWriteSearchSuggestionsDelay);
+-	}
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::writeSearchSuggestionsIfNeeded() {
+@@ -3268,47 +2890,7 @@
+ }
+ 
+ void Account::writeSearchSuggestions() {
+-	Expects(_owner->sessionExists());
+-
+-	const auto top = _owner->session().topPeers().serialize();
+-	const auto recent = _owner->session().recentPeers().serialize();
+-	const auto settingsSearches
+-		= _owner->session().recentSettingsSearches().serialize();
+-	const auto guestChatBots
+-		= _owner->session().topGuestChatBots().serialize();
+-	const auto moneyRecipients
+-		= _owner->session().recentMoneyRecipients().serialize();
+-	if (top.isEmpty()
+-		&& recent.isEmpty()
+-		&& settingsSearches.isEmpty()
+-		&& guestChatBots.isEmpty()
+-		&& moneyRecipients.isEmpty()) {
+-		if (_searchSuggestionsKey) {
+-			ClearKey(_searchSuggestionsKey, _basePath);
+-			_searchSuggestionsKey = 0;
+-			writeMapDelayed();
+-		}
+-		return;
+-	}
+-	if (!_searchSuggestionsKey) {
+-		_searchSuggestionsKey = GenerateKey(_basePath);
+-		writeMapQueued();
+-	}
+-	quint32 size = Serialize::bytearraySize(top)
+-		+ Serialize::bytearraySize(recent)
+-		+ Serialize::bytearraySize(settingsSearches)
+-		+ Serialize::bytearraySize(guestChatBots)
+-		+ Serialize::bytearraySize(moneyRecipients);
+-	EncryptedDescriptor data(size);
+-	data.stream
+-		<< top
+-		<< recent
+-		<< settingsSearches
+-		<< guestChatBots
+-		<< moneyRecipients;
+-
+-	FileWriteDescriptor file(_searchSuggestionsKey, _basePath);
+-	file.writeEncrypted(data, _localKey);
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::readSearchSuggestions() {
+@@ -3358,7 +2940,7 @@
+ }
+ 
+ void Account::writeSelf() {
+-	writeMapDelayed();
++	// Only the worker persists account and message data.
+ }
+ 
+ void Account::readSelf(
+--- a/Telegram/SourceFiles/storage/file_upload.cpp
++++ b/Telegram/SourceFiles/storage/file_upload.cpp
+@@ -314,90 +314,9 @@
+ void Uploader::upload(
+ 		FullMsgId itemId,
+ 		const std::shared_ptr<FilePrepareResult> &file) {
+-	auto preparing = false;
+-	if (file->type == SendMediaType::Photo) {
+-		const auto photo = session().data().processPhoto(
+-			file->photo,
+-			file->photoThumbs);
+-		photo->uploadingData = std::make_unique<Data::UploadState>(
+-			file->partssize);
+-	} else if (file->type == SendMediaType::File
+-		|| file->type == SendMediaType::ThemeFile
+-		|| file->type == SendMediaType::Audio
+-		|| file->type == SendMediaType::Round) {
+-		const auto document = file->thumb.isNull()
+-			? session().data().processDocument(file->document)
+-			: session().data().processDocument(
+-				file->document,
+-				Images::FromImageInMemory(
+-					file->thumb,
+-					ThumbnailFormat(file->filemime),
+-					file->thumbbytes));
+-		document->uploadingData = std::make_unique<Data::UploadState>(
+-			document->size);
+-		preparing = (file->animationJob != nullptr)
+-			|| (file->videoSource != nullptr)
+-			|| (file->archive != nullptr);
+-		if (preparing) {
+-			document->uploadingData->preparing = true;
+-		}
+-		if (const auto active = document->activeMediaView()) {
+-			if (!file->goodThumbnail.isNull()) {
+-				active->setGoodThumbnail(std::move(file->goodThumbnail));
+-			}
+-			if (!file->thumb.isNull()) {
+-				active->setThumbnail(file->thumb);
+-			}
+-		}
+-		if (!file->goodThumbnailBytes.isEmpty()) {
+-			document->owner().cache().putIfEmpty(
+-				document->goodThumbnailCacheKey(),
+-				Storage::Cache::Database::TaggedValue(
+-					std::move(file->goodThumbnailBytes),
+-					Data::kImageCacheTag));
+-		}
+-		if (!preparing && !file->content.isEmpty()) {
+-			document->setDataAndCache(file->content);
+-		}
+-		if (!preparing
+-			&& !file->filepath.isEmpty()
+-			&& !file->temporaryPath) {
+-			document->setLocation(Core::FileLocation(file->filepath));
+-		} else if (!preparing
+-			&& !file->content.isEmpty()
+-			&& !document->saveToCache()
+-			&& !document->forbidsFileSave()
+-			&& !document->useStreamingLoader()
+-			&& Core::App().canSaveFileWithoutAskingForPath()) {
+-			const auto path = DocumentFileNameForSave(document);
+-			if (!path.isEmpty()) {
+-				auto f = QFile(path);
+-				if (f.open(QIODevice::WriteOnly)
+-					&& f.write(file->content) == file->content.size()) {
+-					f.close();
+-					document->setLocation(Core::FileLocation(path));
+-					session().local().writeFileLocation(
+-						document->mediaKey(),
+-						Core::FileLocation(path));
+-				}
+-			}
+-		}
+-		if (file->type == SendMediaType::ThemeFile) {
+-			document->checkWallPaperProperties();
+-		}
+-		if (file->videoCover) {
+-			session().data().processPhoto(
+-				file->videoCover->photo,
+-				file->videoCover->photoThumbs);
+-		}
+-	}
+-	_queue.push_back({ itemId, file });
+-	if (preparing) {
+-		_queue.back().preparing = true;
+-		startTranscode(itemId);
+-	} else if (!_nextTimer.isActive()) {
+-		maybeSend();
+-	}
++	// Do not write, cache or transcode a file for an unsupported transport.
++	// Callers install their failure handlers and local item after upload().
++	crl::on_main(this, [=] { notifyFailed({ itemId, file }); });
+ }
+ 
+ void Uploader::startTranscode(FullMsgId itemId) {
+--- a/Telegram/SourceFiles/window/window_separate_id.cpp
++++ b/Telegram/SourceFiles/window/window_separate_id.cpp
+@@ -6,6 +6,7 @@
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "window/window_separate_id.h"
++#include "elsewire/bridge.h"
+ 
+ #include "core/application.h"
+ #include "data/data_channel.h"
+@@ -111,4 +112,8 @@
+ 
+ bool CanShowSeparateWindow(SeparateId id) {
++	// The foreground call and device controls follow a single active chat.
++	if (id.thread && Elsewire::projected(id.thread->peer()->id.value)) {
++		return false;
++	}
+ 	return SeparateWindowThreadAvailable(id) && !SeparateWindowLocked(id);
+ }
+--- a/Telegram/SourceFiles/mainwidget.cpp
++++ b/Telegram/SourceFiles/mainwidget.cpp
+@@ -7,4 +7,5 @@
+ */
+ #include "mainwidget.h"
++#include "elsewire/bridge.h"
+ 
+ #include "api/api_news_feed.h"
+@@ -1535,5 +1536,7 @@
+ 	}
+ 
+-	if (peerId && (OptionUseNewChatView.value() || params.fromNews)) {
++	// Only the stock HistoryWidget composer submits through the Elsewire worker.
++	if (peerId && !Elsewire::projected(peerId.value)
++			&& (OptionUseNewChatView.value() || params.fromNews)) {
+ 		const auto history = session().data().history(peerId);
+ 		if (showAtMsgId == ShowAndStartBotMsgId) {
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -314,4 +314,6 @@
+ , _botInfoLocalizations(
+ 	std::make_unique<Api::BotInfoLocalizations>()) {
++	// Elsewire restores dialogs locally and never requests an upstream page.
++	_initialDialogs = InitialDialogs::FirstPage;
+ 	crl::on_main(session, [=] {
+ 		// You can't use _session->lifetime() in the constructor,
