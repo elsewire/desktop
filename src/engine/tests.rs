@@ -10,8 +10,20 @@ use std::{cell::RefCell, rc::Rc};
 const ORIGIN: &str = "https://chat.example";
 const INSTANCE: &str = "test";
 const PEER: u64 = 9_007_199_254_740_993;
-const PASSWORD: &str = "synthetic-password";
 const EMAIL: &str = "test@example.invalid";
+
+fn test_password() -> &'static str {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::sync::LazyLock;
+
+    static VALUE: LazyLock<String> = LazyLock::new(|| {
+        let mut bytes = [0; 24];
+        SystemRandom::new().fill(&mut bytes).unwrap();
+        URL_SAFE_NO_PAD.encode(bytes)
+    });
+    &VALUE
+}
 
 #[derive(Default)]
 struct Fixture {
@@ -101,7 +113,7 @@ impl Transport for Server {
                         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &f.device)
                             .verify(&f.transcript, &finish.device_signature)
                             .unwrap();
-                        if finish.password != PASSWORD {
+                        if finish.password != test_password() {
                             failure("invalid_credentials")
                         } else if f.totp {
                             auth(Step::TotpRequired(wire::TotpRequired {
@@ -197,7 +209,7 @@ impl Server {
 
     fn chat(&self) -> Engine {
         let mut engine = self.open();
-        assert!(engine.handle(login(PASSWORD)).screen == Screen::Chat);
+        assert!(engine.handle(login(test_password())).screen == Screen::Chat);
         assert_eq!(
             engine.handle(Action::Lookup("@fern".into())).selected,
             Some(PEER)
@@ -254,7 +266,7 @@ fn invalid_account_snapshot_cannot_unlock_or_replace_the_vault() {
     .unwrap();
     let result = engine.restore(Box::new(|_| panic!("unexpected write")), &bytes);
     assert_eq!(result.unwrap_err(), BAD_RECORD);
-    assert!(engine.handle(login(PASSWORD)).screen == Screen::Locked);
+    assert!(engine.handle(login(test_password())).screen == Screen::Locked);
     assert!(engine.save.is_none());
     assert_eq!(server.0.borrow().calls, 0);
 }
@@ -278,7 +290,7 @@ fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
         engine
     };
     let mut engine = unlock();
-    assert!(engine.handle(login(PASSWORD)).screen == Screen::Chat);
+    assert!(engine.handle(login(test_password())).screen == Screen::Chat);
     let public = server.0.borrow().device.clone();
     engine.handle(Action::Lookup("fern".into()));
     server.0.borrow_mut().reject = Some("unauthenticated");
@@ -290,7 +302,7 @@ fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
     assert!(engine.view.screen == Screen::Auth && engine.view.can_discard);
     server.0.borrow_mut().reject = None;
     server.0.borrow_mut().totp = true;
-    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert_eq!(server.0.borrow().device, public);
     // Discard is only available from the recovery screen.
     assert!(engine.handle(Action::Logout).screen == Screen::Totp);
@@ -306,7 +318,7 @@ fn encrypted_outbox_survives_expiry_lock_and_device_reauthentication() {
 fn device_proof_totp_and_restore() {
     let server = Server::default();
     let mut engine = server.open();
-    let mut attempt = login(PASSWORD);
+    let mut attempt = login(test_password());
     if let Action::Login { instance, .. } = &mut attempt {
         *instance = "different".into();
     }
@@ -314,7 +326,7 @@ fn device_proof_totp_and_restore() {
     assert!(server.0.borrow().device.is_empty());
     assert!(engine.handle(login("wrong")).screen == Screen::Auth);
     server.0.borrow_mut().totp = true;
-    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert!(server.0.borrow().saved.is_empty());
     assert!(
         engine
@@ -328,7 +340,7 @@ fn device_proof_totp_and_restore() {
             .screen
             == Screen::Auth
     );
-    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert!(
         engine
             .handle(Action::Totp(Secret::new("123456".into())))
@@ -336,14 +348,14 @@ fn device_proof_totp_and_restore() {
             == Screen::Chat
     );
     let bytes = server.0.borrow().saved.clone();
-    assert!(!String::from_utf8_lossy(&bytes).contains(PASSWORD));
+    assert!(!String::from_utf8_lossy(&bytes).contains(test_password()));
     let key = server.0.borrow().device.clone();
     engine.handle(Action::Lock);
     let mut engine = server.open();
     assert!(engine.view.screen == Screen::Chat);
     server.0.borrow_mut().reject = Some("unauthenticated");
     assert!(engine.handle(Action::Poll).screen == Screen::Auth);
-    assert!(engine.handle(login(PASSWORD)).screen == Screen::Totp);
+    assert!(engine.handle(login(test_password())).screen == Screen::Totp);
     assert_eq!(server.0.borrow().device, key);
     assert!(engine.handle(Action::Lock).screen == Screen::Locked);
 }
@@ -363,7 +375,7 @@ fn signup_and_offline_logout() {
         username: "sky".into(),
         display_name: "Sky".into(),
         code: Secret::new("123456".into()),
-        password: Secret::new(PASSWORD.into()),
+        password: Secret::new(test_password().into()),
     });
     assert!(view.screen == Screen::Chat);
     server.0.borrow_mut().offline = true;
@@ -528,7 +540,7 @@ fn paired(server: &Server) -> Engine {
     let peer = execute(
         &Recipient,
         "",
-        json!({"op":"signup","email":"fern@example.invalid","password":PASSWORD,"username":"fern","display_name":"Fern","code":"123456"}),
+        json!({"op":"signup","email":"fern@example.invalid","password":test_password(),"username":"fern","display_name":"Fern","code":"123456"}),
     );
     let init = execute(
         &Recipient,
@@ -584,6 +596,6 @@ fn local_expiry_removes_the_private_session_before_another_call() {
     let expired = engine.handle(Action::Poll);
     assert!(expired.screen == Screen::Auth && expired.secret.card.is_empty());
     assert_eq!(server.0.borrow().calls, calls);
-    let signed_in = engine.handle(login(PASSWORD));
+    let signed_in = engine.handle(login(test_password()));
     assert!(signed_in.screen == Screen::Chat && signed_in.secret.peers.is_empty());
 }
