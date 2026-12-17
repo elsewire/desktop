@@ -1,6 +1,7 @@
 #include "../channel.h"
 #include "../controls.h"
 #include "../signin.h"
+#include <optional>
 
 #include <QtCore/QDir>
 #include <QtCore/QJsonArray>
@@ -136,10 +137,11 @@ int main(int argc, char **argv) {
 	auth.hide();
 	Elsewire::SignIn *form = nullptr;
 	auto stage = 0;
-	Elsewire::Channel channel([&](QString op, QJsonObject reply) {
+	std::optional<Elsewire::Channel> channel;
+	channel.emplace([&](QString op, QJsonObject reply) {
 		form->updateView(op, reply);
 		if (malformed) {
-			app.exit(channel.failed() && !form->isEnabled() ? 0 : 4);
+			app.exit(channel->failed() && !form->isEnabled() ? 0 : 4);
 		} else if (stage == 0 && op == "unlock" && reply["screen"] == "locked"
 				&& !reply["error"].toString().isEmpty()) {
 			stage++;
@@ -152,20 +154,20 @@ int main(int argc, char **argv) {
 		} else if (stage == 1 && op == "unlock" && reply["screen"] == "auth"
 				&& form->findChild<QLineEdit*>("origin")->isVisible()) {
 			stage++;
-			channel.submit({ { "op", "lock" } });
+			channel->submit({ { "op", "lock" } });
 		} else {
 			app.exit(stage == 2 && op == "lock" && reply["screen"] == "locked" ? 0 : 6);
 		}
 	});
 	form = new Elsewire::SignIn(&window, [&](QJsonObject action) {
-		return channel.submit(action);
+		return channel->submit(action);
 	});
-	if (channel.submit({ { "op", "unlock" }, { "password", QString(65536, 'a') } })) {
+	if (channel->submit({ { "op", "unlock" }, { "password", QString(65536, 'a') } })) {
 		return 7;
 	}
 	form->findChild<QLineEdit*>("password")->setText("short");
 	form->findChild<QPushButton*>("submit")->click();
-	if (!malformed && channel.submit({ { "op", "lock" } })) {
+	if (!malformed && channel->submit({ { "op", "lock" } })) {
 		return 8;
 	}
 	QTimer::singleShot(30000, &app, [&] { app.exit(9); });
